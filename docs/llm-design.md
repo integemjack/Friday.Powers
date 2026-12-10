@@ -15,7 +15,7 @@ llama-server（b11541）有多槽位、连续批处理、统一 KV、每个槽�
 
 ## 2. llama.cpp 的版本
 
-`CMakeLists.txt` 的 `LLM_LLAMA_TAG`（现在 b12708，0.3 起；0.1–0.2 是 b11541）。照着 server 写的几处（换版本时对一遍）：
+`CMakeLists.txt` 的 `LLM_LLAMA_TAG`（现在 b13132，0.4 起；0.3 是 b12708；0.1–0.2 是 b11541）。照着 server 写的几处（换版本时对一遍）：
 `ChatFormat::prepare` ↔ `server-common.cpp` 的 `oaicompat_chat_params_parse` 与 `server-schema.cpp` 的采样字段；
 `ChatStream` ↔ `server-task.cpp` 的 `task_result_state::update_chat_msg`、`to_json_oaicompat_chat*`；
 `Scheduler` ↔ `server-context.cpp` 的 `update_slots` / `process_token`；`Runtime::load` ↔ `server.cpp` 的 `main` / `load_model`。
@@ -32,6 +32,24 @@ Inkling 2 是「混合 + 滑窗」：每层既有短卷积（`shortconv`，固�
 还有按距离的相对位置偏置（新的 `hybrid_iswa_rel` 内存）。`guessMemoryKind` 按 `.shortconv.` 认成 hybrid，`seq_rm` 是 full，
 走 §3.3 的检查点分叉；Mini 的 6–18 层循环 3 遍、每遍各有一份 KV 和卷积状态（48 个缓存层），这些都在 llama.cpp 里，调度器不用管。
 Mini 是 MoE（128 选 8），按 §「MoE 上下文下限」保 128K：16 GB 的 M1 上 Q2_K_XL 放不下 128K，专家挪到内存后只有 0.7 tok/s。
+
+b12708 → b13132（0.4，为了 Qwen4：12-03 发布的 Qwen4-35B-A3B 架构仍是 `qwen4exp`，但 GGUF 的分词器是新的 `qwen4`——
+b12708 加载就报 `unknown pre-tokenizer type: 'qwen4'`；另外解析器认它的紧凑思考 `<think></think>`、`<|im_start|>tool` 角色，
+修了空字符串参数，支持没有专家的稠密版）。新架构 `minicpm5_moe`、`raon1`、`hy_v4_flash`、`ergo`、`clef-omni`（打分模型，不能对话）。
+对过的差别：`tool_choice` 从枚举变成「模式 + 允许的工具名」（`common_chat_tool_choice`），`common_chat_tool_choice_parse_oaicompat`
+收 JSON 和工具列表——可以指定工具（`{"type":"function",…}`、`allowed_tools`），探针缓存的键带上允许的工具名；server 的
+`reasoning_effort` 把 `off` 也当关思考（Qwen4 的模板只认 xhigh / high / low / off），带工具时 `response_format` / `json_schema` 回 400，
+采样多了 `repetition_penalty` 别名；`mtmd_helper_support_video` 弃用，改 `mtmd_helper_get_capabilities`。媒体标记改成渲染时按
+`COMMON_CHAT_MARK_MEDIA` 标出（common 从消息里的 `media_marker` 部件收集标记，这里每个运行时一个标记照样行；Inkling 2 的看图
+分段跟着改对了）。`update_chat_msg`、流式输出、`process_token` 没变；server 的 `update_slots` 改了检查点淘汰（这里自己管检查点）、
+decode 失败清掉槽位的缓存（这里本来就 `rollback`）。llama.h 只多一行注释，`_WIN32` 段用到的 `common_get_env` 还在，没有新的量化类型；
+Qwen4 用的 `llama_memory_hybrid_idx` 只许整条 `seq_cp`，分叉改了（§3.3）。
+
+实测（2026-12-10，16 GB M1，`-c 16384`）：Qwen4-35B-A3B UD-IQ2_XXS（23.4 GB，比内存大）带 mmproj 加载、对话、`reasoning_effort: low`、
+关思考（不出思考）、工具调用和回填复用、指定工具（问天气只许调 get_time 就调 get_time）、`off`、两个 400、看图（7395）都对，短回答 8–25 秒，
+从前缀分叉的第二个会话 2.4 秒（不分叉 26 秒）。模板报的档是 low / high / xhigh（`off` 不在档里，关思考走 enable_thinking）。
+`tool_choice: none` 时工具照样交给模板，Qwen4 会把工具调用写成正文（同 llama-server）。Inkling-2-Mini 回归：对话、工具、复用、
+分叉、看图同 0.3；它的专用解析器不管指定工具（llama-server 一样）。Qwen3-4B 全过。
 
 ## 3. 基数树
 
@@ -63,8 +81,11 @@ Mini 是 MoE（128 选 8），按 §「MoE 上下文下限」保 128K：16 GB �
 ### 3.3 混合 / 循环 / 滑窗模型
 
 Qwen3.5 这类线性注意力（Gated DeltaNet）+ 全注意力的混合模型，循环状态是每个序列一份、固定大小、不能回退。
-分叉只能在存了检查点的地方：先 `seq_cp` 注意力那段（循环状态这时跟着来源序列的末尾），再用检查点
-（`llama_state_seq_set_data_ext(PARTIAL_ONLY)`）盖掉循环部分——它先 `seq_rm(dst)` 再分配新的格子，不会改到来源序列。
+分叉只能在存了检查点的地方：先整条 `seq_cp` 过来（统一 KV 里只给格子添序列号；循环状态这时跟着来源序列的末尾），再像同会话回退那样
+用检查点（`llama_state_seq_set_data_ext(PARTIAL_ONLY)`）盖掉循环部分——它先 `seq_rm(dst)` 再分配新的格子，不会改到来源序列——
+最后 `seq_rm(dst, 检查点位置, -1)` 删掉检查点之后的注意力 KV（和 StateFile 存盘时的回退同一套）。0.3 之前是只拷检查点之前那段
+（`seq_cp(src, dst, 0, pos)`），b13132 的 `llama_memory_hybrid_idx`（Qwen4、Kimi K3.1、GLM-5 Next 的稀疏注意力 + 索引缓存）只许整条拷，
+拷一段直接 `GGML_ASSERT`（实测 Qwen4 第二个会话分叉时进程退出），所以改成整条拷再回退；只能拷一段的 PART 型照旧。
 检查点放在 v1 实测过的边界：系统提示末尾 P、每轮用户消息之前 B、提示末尾 E；分叉出来的序列共用来源的检查点字节（`StateBlob`，不拷贝）。
 这类模型每个序列多占一份循环状态（Qwen3.5-9B 约 50 MiB），所以序列数少（parallel + 4）。滑窗模型（Gemma）同理（PARTIAL_ONLY 存的是窗口）。
 这就是 SGLang Unified Radix Cache 里的 MAMBA / SWA 组件：只有检查点处能复用。
@@ -121,4 +142,5 @@ RTX PRO 6000（96 GB），Qwen3.6-35B-A3B（混合 MoE，NVFP4 的 Q4_K_M GGUF�
 ## 5. 以后
 
 - 落盘一层：被腾掉的会话序列按回合边界存到 `<数据目录>/kv/`（v1 的 `StateFile`，已经编进来了），同一会话再来时先读回来；
-- 投机解码：b12708 有 `draft-mtp` / `draft-eagle3` / `ngram-*` 和 Inkling 2 的 DSpark（仓库里的 `dspark-*.gguf`），带 MTP 头的模型（Qwen3.5 MTP 版）可以直接用。
+- 投机解码：b13132 有 `draft-mtp` / `draft-eagle3` / `ngram-*`、DSpark（含 Inkling 2）、DFlash2（含 Inkling-2-Mini），带 MTP 头的模型（Qwen3.5 MTP 版）可以直接用；
+  unsloth 的 Qwen4 仓库在 `MTP/` 下另给了 `mtp-*.gguf`、`dflash-*.gguf` 草稿。

@@ -144,7 +144,11 @@ std::string probeKey(const common_chat_templates_inputs& inputs, size_t nSystem)
     }
     add(inputs.json_schema);
     add(inputs.grammar);
-    key += '|' + std::to_string(int(inputs.tool_choice)) + ',' + std::to_string(int(inputs.parallel_tool_calls)) + ','
+    // b13132 起 tool_choice 是模式 + 允许的工具名（指定工具 / allowed_tools 时只把这几个交给模板和解析器）
+    key += "|choice";
+    for (const std::string& name : inputs.tool_choice.allowed)
+        add(name);
+    key += '|' + std::to_string(int(inputs.tool_choice.mode)) + ',' + std::to_string(int(inputs.parallel_tool_calls)) + ','
         + std::to_string(int(inputs.reasoning_format)) + ',' + std::to_string(int(inputs.enable_thinking)) + ','
         + std::to_string(int(inputs.use_jinja)) + ',' + std::to_string(int(inputs.force_pure_content));
     const std::time_t now = std::chrono::system_clock::to_time_t(inputs.now);
@@ -183,7 +187,8 @@ int ChatFormat::prepare(json body, ChatRequest& out, std::string* error) const
         // MARK: oaicompat_chat_params_parse
         const json tools = body.contains("tools") ? body["tools"] : json();
         const bool hasTools = tools.is_array() && !tools.empty();
-        const std::string toolChoice = valueOr<std::string>(body, "tool_choice", "auto");
+        // b13132 起 tool_choice 也可以是对象：指定工具 {"type":"function","function":{"name":…}}、{"type":"allowed_tools",…}
+        const json toolChoice = valueOr<json>(body, "tool_choice", json("auto"));
         if (!m_env.useJinja) {
             if (hasTools)
                 throw std::runtime_error("tools param requires --jinja flag");
@@ -261,7 +266,7 @@ int ChatFormat::prepare(json body, ChatRequest& out, std::string* error) const
         inputs.messages = common_chat_msgs_parse_oaicompat(toCommon(messages));
         if (tools.is_array())
             inputs.tools = common_chat_tools_parse_oaicompat(toCommon(tools));
-        inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(toolChoice);
+        inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(toCommon(toolChoice), inputs.tools);
         inputs.json_schema = jsonSchema.is_null() ? std::string() : jsonSchema.dump();
         inputs.grammar = grammar;
         inputs.use_jinja = m_env.useJinja;
@@ -290,8 +295,13 @@ int ChatFormat::prepare(json body, ChatRequest& out, std::string* error) const
         if (body.contains("reasoning_format") && body["reasoning_format"].is_string())
             inputs.reasoning_format = common_reasoning_format_from_name(body["reasoning_format"].get<std::string>());
         inputs.enable_thinking = m_env.enableThinking;
-        if (!inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && body.contains("grammar"))
-            throw std::invalid_argument("Cannot use custom grammar constraints with tools.");
+        if (!inputs.tools.empty() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+            if (body.contains("grammar"))
+                throw std::invalid_argument("Cannot use custom grammar constraints with tools.");
+            // == server b13132：带工具时不能再限定输出格式
+            if (!jsonSchema.is_null())
+                throw std::invalid_argument("Cannot use response_format or json_schema with tools.");
+        }
 
         // 模板 kwargs：命令行的 + 请求的（值按 JSON 文本存）
         inputs.chat_template_kwargs = m_env.templateKwargs;
@@ -319,7 +329,8 @@ int ChatFormat::prepare(json body, ChatRequest& out, std::string* error) const
         };
         if (body.contains("reasoning_effort")) {
             const std::string effort = valueOr<std::string>(body, "reasoning_effort", std::string());
-            if (effort == "none") {
+            // b13132 起 "off" 也是关思考（Qwen4 的模板只认 xhigh / high / low / off，enable_thinking=true 配 off 会报错）
+            if (effort == "none" || effort == "off") {
                 inputs.enable_thinking = false;
                 if (hasLevel(effort))
                     inputs.chat_template_kwargs["reasoning_effort"] = json(effort).dump();
@@ -398,7 +409,7 @@ int ChatFormat::prepare(json body, ChatRequest& out, std::string* error) const
         readNumber<float>(body, { "dynatemp_range" }, sampling.dynatemp_range);
         readNumber<float>(body, { "dynatemp_exponent" }, sampling.dynatemp_exponent);
         readNumber<int32_t>(body, { "repeat_last_n" }, sampling.penalty_last_n, 0, INT32_MAX, true);
-        readNumber<float>(body, { "repeat_penalty" }, sampling.penalty_repeat);
+        readNumber<float>(body, { "repeat_penalty", "repetition_penalty" }, sampling.penalty_repeat);
         readNumber<float>(body, { "frequency_penalty" }, sampling.penalty_freq);
         readNumber<float>(body, { "presence_penalty" }, sampling.penalty_present);
         readNumber<float>(body, { "dry_multiplier" }, sampling.dry_multiplier);

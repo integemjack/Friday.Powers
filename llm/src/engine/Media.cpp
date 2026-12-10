@@ -339,7 +339,7 @@ std::string cleanLoadError(std::string text)
 
 class MtmdMedia final : public Media {
 public:
-    MtmdMedia(mtmd::context_ptr context, std::string marker, const common_params& params, int nUbatch)
+    MtmdMedia(mtmd::context_ptr context, std::string marker, const llama_model* model, const common_params& params, int nUbatch)
         : m_context(std::move(context))
         , m_marker(std::move(marker))
         , m_ffmpegDirectory(params.video_ffmpeg_bin_dir)
@@ -349,9 +349,11 @@ public:
         m_options.video_params.fps_target = params.video_fps;
         m_options.video_params.timestamp_interval_ms = params.video_timestamp_interval_ms;
         m_options.video_params.ffmpeg_bin_dir = m_ffmpegDirectory.empty() ? nullptr : m_ffmpegDirectory.c_str();
-        m_vision = mtmd_support_vision(m_context.get());
-        m_audio = mtmd_support_audio(m_context.get());
-        m_video = mtmd_helper_support_video(m_context.get());
+        // b13132 起能力一起问（mtmd_helper_support_video 弃用）；视频只算内置解码器（这里关了 MTMD_VIDEO，总是否）
+        const mtmd_helper_cap capabilities = mtmd_helper_get_capabilities(model, m_context.get());
+        m_vision = capabilities.vision;
+        m_audio = capabilities.audio;
+        m_video = capabilities.video;
         m_mrope = mtmd_decode_use_mrope(m_context.get());
     }
     // m_options 里指着 m_ffmpegDirectory 的缓冲区：不能拷贝 / 移动
@@ -779,7 +781,7 @@ std::unique_ptr<Media> Media::load(const std::string& mmprojPath, llama_model* m
                 }
             }
         }
-        auto media = std::make_unique<MtmdMedia>(std::move(context), marker, params, nUbatch);
+        auto media = std::make_unique<MtmdMedia>(std::move(context), marker, model, params, nUbatch);
         logf(FLR_LOG_NOTICE, "看图：视觉投影 %s 已加载，用时 %.0f ms（看图 %s、听音 %s、视频 %s，%s）", fileName(mmprojPath).c_str(),
              millisecondsSince(started), media->supportsImages() ? "是" : "否", media->supportsAudio() ? "是" : "否",
              media->supportsVideo() ? "是" : "否", media->usesMrope() ? "M-RoPE 位置" : "普通位置");

@@ -763,10 +763,15 @@ std::unique_ptr<Runtime> Runtime::load(const LoadOptions& options, flr_progress_
     environment.caps = runtime->m_caps;
     environment.effortLevels = runtime->m_effortLevels;
     environment.effortRejected = runtime->m_effortRejected;
-    if (std::find(runtime->m_effortLevels.begin(), runtime->m_effortLevels.end(), "none") != runtime->m_effortLevels.end()
-        && templateIgnoresEnableThinking(runtime->m_templates.get())) {
-        environment.thinkingOffEffort = "none";
-        logf(FLR_LOG_NOTICE, "模板不看 enable_thinking，关思考时用 reasoning_effort=none");
+    // 关思考的档：模板认 none 用 none，否则认 off 用 off（b13132 起 server 两个都当关思考）
+    for (const char* off : { "none", "off" }) {
+        if (std::find(runtime->m_effortLevels.begin(), runtime->m_effortLevels.end(), off) == runtime->m_effortLevels.end())
+            continue;
+        if (templateIgnoresEnableThinking(runtime->m_templates.get())) {
+            environment.thinkingOffEffort = off;
+            logf(FLR_LOG_NOTICE, "模板不看 enable_thinking，关思考时用 reasoning_effort=%s", off);
+        }
+        break;
     }
     environment.useJinja = params.use_jinja;
     environment.prefillAssistant = params.prefill_assistant;

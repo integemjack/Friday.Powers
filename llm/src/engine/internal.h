@@ -185,7 +185,8 @@ public:
     virtual bool restorePartial(int seq, const std::vector<uint8_t>& data) = 0;
     /// 同上，检查点版（空 = 失败）
     bool restorePartial(int seq, const StateBlob& data) { return data && restorePartial(seq, *data); }
-    /// （v2.7）src 的前 [0, p1) 位置交给 dst（dst 先清空）：统一 KV 里只给格子添一个序列号，不拷数据
+    /// （v2.7）src 的前 [0, p1) 位置交给 dst（dst 先清空）：统一 KV 里只给格子添一个序列号，不拷数据。只用于 PART 型（混合模型的
+    /// hybrid_idx 不许拷一段，分叉改成 seqCopy + 回退到检查点）
     virtual void seqShare(int src, int dst, llama_pos p1) = 0;
     /// llama_state_seq_get_data_ext(…, LLAMA_STATE_SEQ_FLAGS_NONE)：整条序列
     virtual std::vector<uint8_t> fullState(int seq) = 0;
@@ -264,8 +265,8 @@ public:
     void discardAfter(MemoryOps& memory, int seq, size_t limit);
     /// 序列被清空之后（memory.seqClear）：账本、检查点、前缀快照全清
     void clear();
-    /// 从 source 分叉（v2.7，基数树）：这个序列的 KV 已经由调用方准备好（seqCopy 了 source 的前 keep 项，不可回退的模型再恢复了
-    /// keep 处的检查点）。账本换成 source 账本的前 keep 项，source 里 n_items ≤ keep 的检查点一起带过来（共用状态字节，不拷贝）
+    /// 从 source 分叉（v2.7，基数树）：这个序列的 KV 已经由调用方准备好（PART 型 seqShare 了 source 的前 keep 项；不可回退的模型
+    /// seqCopy 整条、恢复 keep 处的检查点、删掉检查点之后的 KV）。账本换成 source 账本的前 keep 项，source 里 n_items ≤ keep 的检查点一起带过来（共用状态字节，不拷贝）
     void fork(const SequenceCache& source, size_t keep);
     /// 账本的「代」：截断、清空、换内容（adopt / fork）时 +1，只追加时不变（RadixTree::sync 据此只接新的那段）
     uint64_t generation() const;

@@ -722,9 +722,10 @@ struct Scheduler::Impl {
             }
             if (!checkpoint)
                 return false;
-            // 先拿注意力 KV 的那段（循环状态这时跟着 source 的末尾），再用检查点盖掉循环 / 滑窗那部分
-            config.memory->seqShare(source, seq, checkpoint->pos);
-            if (!config.memory->restorePartial(seq, checkpoint->partial)) {
+            // 整条拷过来，再同会话回退那样退到检查点：恢复循环 / 滑窗那部分、删掉检查点之后的注意力 KV（同 StateFile 的 stateAt）。
+            // 不用只拷一段的 seqShare：b13132 的 llama_memory_hybrid_idx（Qwen4、Kimi K3.1、GLM-5 Next）只许整条 seq_cp，拷一段直接 GGML_ASSERT
+            config.memory->seqCopy(source, seq);
+            if (!config.memory->restorePartial(seq, checkpoint->partial) || !config.memory->seqRemove(seq, checkpoint->pos, -1)) {
                 clearSequence(seq);
                 return false;
             }

@@ -67,12 +67,21 @@ Friday 的预留 = 生图 / 生视频模型文件的大小（主模型 + VAE + �
 - `priority`：排队时大的先（主智能体 1000，子智能体用层数，旁路请求放中间）。
 - `main`：主智能体的对话。KV 池满时最后腾它。
 
-思考（0.3 起同 llama-server b12708）：顶层的 `enable_thinking`（Friday 的本地引擎这样发）或 `chat_template_kwargs.enable_thinking`
-开关思考；`reasoning_effort` 选档，`none` = 关，模板认 `none` 这一档时照样交给模板，模板会报错的档回 400。
+思考（0.4 起同 llama-server b13132）：顶层的 `enable_thinking`（Friday 的本地引擎这样发）或 `chat_template_kwargs.enable_thinking`
+开关思考；`reasoning_effort` 选档，`none` 或 `off`（0.4 起）= 关，模板认这一档时照样交给模板（Qwen4 的模板只认 xhigh / high / low / off，
+`enable_thinking: true` 配 `off` 会报错，所以 `off` 也要关掉 `enable_thinking`），模板会报错的档回 400。
 模板不看 `enable_thinking`、只认 `reasoning_effort` 的（Inkling 2、gpt-oss 一类，加载时同一句话开 / 关各渲染一次比出来）：
-关思考又没给档时自动补 `reasoning_effort: none`（Inkling 2 渲染成「Thinking effort level: 0」：想得少，但模型仍会先想一小段，
+关思考又没给档时自动补 `reasoning_effort: none`（模板只认 `off` 时补 `off`，0.4 起）（Inkling 2 渲染成「Thinking effort level: 0」：想得少，但模型仍会先想一小段，
 模板没有跳过思考的写法，llama-server 也一样；实测 Mini 算 17×23，缺省 0.9 档想 454 字、0 档 220 字）。
 模板认哪些档在 `/v1/info` 的 `model.loaded.reasoning_effort_levels`（低到高）。
+
+工具（0.4 起同 llama-server b13132）：`tool_choice` 除了 `auto` / `none` / `required`，还可以指定工具
+`{"type":"function","function":{"name":…}}`（只许调这一个、必须调）或 `{"type":"allowed_tools","allowed_tools":{"mode":"auto|required","tools":[…]}}`
+（只把这几个交给模板和解析器）；名字要正好对上 `tools` 里的一个，否则 400。只有通用的自动解析器和 qwen3-coder（Qwen3.5、Qwen4）、
+functionary、kimi-k2、ministral3 的解析器按名字限定，Inkling 2 等专用解析器还不管（llama-server 一样；实测 Inkling-2-Mini 指定 get_time
+仍调了 get_weather）。`none` 时工具照样交给模板、只是不解析工具调用，模型还写工具调用的话原样出现在正文里（llama-server 一样，
+实测 Qwen4）；不想让它调就别带 `tools`。带工具（`tool_choice` 不是 `none`）时不能再给
+`grammar`、`response_format` / `json_schema`（400）。采样的 `repetition_penalty` 是 `repeat_penalty` 的别名。
 
 ## 3. 返回
 

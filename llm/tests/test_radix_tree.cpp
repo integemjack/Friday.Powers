@@ -168,11 +168,16 @@ RT_TEST(fork_hybrid_model_restores_checkpoint)
     RT_CHECK(p != nullptr);
     RT_CHECK(p->hasData());
 
-    // 先拿注意力的那段（循环状态这时是 source 末尾的），再用 P 的检查点盖掉循环状态
-    memory.seqShare(0, 2, p->pos);
+    // 同 Scheduler::fork：整条拷过来（循环状态这时是 source 末尾的），用 P 的检查点盖掉循环状态，再删掉 P 之后的注意力 KV
+    // （b13132 的 hybrid_idx 不许只拷一段）；没先恢复检查点时删尾巴会被拒（循环状态已在那之后）
+    memory.seqCopy(0, 2);
     RT_CHECK_EQ(memory.recurrent(2), llama_pos(699));
+    RT_CHECK(!memory.seqRemove(2, p->pos, -1));
     RT_CHECK(memory.restorePartial(2, p->partial));
     RT_CHECK_EQ(memory.recurrent(2), llama_pos(299));
+    RT_CHECK(memory.seqRemove(2, p->pos, -1));
+    RT_CHECK_EQ(memory.cellCount(2), size_t(300));
+    RT_CHECK_EQ(memory.seqPosMax(2), llama_pos(299));
     flr::SequenceCache target;
     target.fork(source, 300);
     RT_CHECK_EQ(target.ledger().size(), size_t(300));

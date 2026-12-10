@@ -2,6 +2,7 @@
 // 同一时间只加载一个大模型（显存只够一个）。请求要的模型和加载着的不一样时，等加载着的那个的请求都结束再换；
 // 换的时候来的请求等换完。模型文件由 Friday 的模型库下载：请求里 x_friday.model_path 直接给路径，或者 model 写模型 id
 // （「组织/仓库:量化档」），在 --models 给的目录里找（魔搭的缓存布局 <目录>/<组织>/<仓库>/*.gguf，HF 的 models--组织--仓库/snapshots/*/）。
+// MTP 草稿文件（unsloth 的仓库里 MTP/mtp-<模型>-<量化>.gguf，和模型一起下载）在模型旁边找，找到就用它做投机解码（docs/llm-design.md §6）。
 #pragma once
 
 #include "Runtime.h"
@@ -30,6 +31,10 @@ struct HostOptions {
     int perSequence = 0;
     /// 追加给 llama 的参数（llama-server 的写法）
     std::vector<std::string> extraArgs;
+    /// 投机解码每步最多起草几个（0 = 不开；--speculative off）
+    int draftMax = 3;
+    /// --speculative on：权重比内存大也开（auto 时不开，见 weightsExceedMemory）
+    bool draftForce = false;
 };
 
 /// 一个请求要的模型
@@ -39,6 +44,8 @@ struct ModelChoice {
     std::string path;
     /// 视觉投影；空 = 纯文本（auto 时在模型旁边找）
     std::string mmproj;
+    /// MTP 草稿文件；空 = 用模型自带的 MTP 层（没有就不开投机解码）。x_friday.draft_path 没给时在模型旁边找
+    std::string draft;
 };
 
 class ModelHost {
@@ -86,5 +93,10 @@ private:
 bool isProjector(const std::string& fileName);
 /// 分片模型的第一片之外的那些（-00002-of-00003.gguf …）
 bool isLaterShard(const std::string& fileName);
+/// 投机解码的草稿文件（mtp-*.gguf；dflash / eagle3 的草稿也不当主模型列）
+bool isDraftModel(const std::string& fileName);
+/// 模型旁边的 MTP 草稿文件：同目录的 mtp-*.gguf，或同目录 / 上一级目录里 MTP 子目录下的（unsloth 的布局：<仓库>/<量化档>/模型.gguf、
+/// <仓库>/MTP/mtp-*.gguf）。几个量化档时 Q8_0 > Q6_K > Q5_K > Q4_K > BF16 > 其它。没有为空
+std::string draftNear(const std::string& modelPath);
 
 } // namespace llm

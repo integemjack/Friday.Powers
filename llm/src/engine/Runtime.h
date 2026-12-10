@@ -3,11 +3,13 @@
 //     再 common_params_parse(LLAMA_EXAMPLE_SERVER)，默认值与 llama-server 逐项相同；统一 KV 池（序列之间共用前缀只改元数据）；
 //     序列数按模型的记忆类型定（纯注意力的序列不占额外显存，多留一些缓存着；混合 / 循环模型每个序列一份循环状态，少留）；
 //     另加一个内部工作序列；common_init_from_params（fit + 权重 + 上下文 + 预热）；mmproj；common_context_can_seq_rm；聊天模板；
+//     带 MTP 头（或给了草稿文件）的模型开投机解码（SpeculativeDecoding.h）；
 //   - 卸载：拒绝新调用，在途请求以 FLR_NOT_READY 结束，等推理线程跑完当前一步、等所有调用方离开，再释放。
 #pragma once
 
 #include "ChatFormat.h"
 #include "Scheduler.h"
+#include "SpeculativeDecoding.h"
 #include "internal.h"
 
 #include <condition_variable>
@@ -43,6 +45,12 @@ struct LoadOptions {
     int perSequence = 0;
     /// 追加给 common_params_parse 的参数（llama-server 的写法；环境变量 FRIDAY_LLAMA_ARGS 也追加在这）
     std::vector<std::string> extraArgs;
+    /// 投机解码（MTP，docs/llm-design.md §6）：每步最多起草几个（0 = 不开）。模型自带 MTP 层或给了 draftPath 才开
+    int draftMax = 3;
+    /// 权重比内存大也开（--speculative on；auto 时不开，见 weightsExceedMemory）
+    bool draftForce = false;
+    /// 单独的 MTP 草稿文件（模型库和模型一起下载的 MTP/mtp-*.gguf）；空 = 用模型自带的 MTP 层
+    std::string draftPath;
 };
 
 class Runtime final : public SequenceHost {
@@ -66,6 +74,9 @@ public:
     bool busy() const;
     const std::string& modelPath() const { return m_modelPath; }
     const std::string& mmprojPath() const { return m_mmprojPath; }
+    /// 加载时要的草稿文件与长度（ModelHost 判断换不换模型）
+    const std::string& requestedDraftPath() const { return m_requestedDraftPath; }
+    int requestedDraftMax() const { return m_requestedDraftMax; }
     const std::string& modelId() const { return m_modelId; }
     /// 同时在算的请求最多几个（Friday 的请求闸门照它定并发）
     int parallel() const { return m_nParallel; }
@@ -74,7 +85,8 @@ public:
     int appSequences() const override { return m_nSeq; }
     int workspaceSequence() const override { return m_nSeqMax - 1; }
     const std::string& modelSha() const override { return m_modelSha; }
-    const std::string& memoryKind() const override { return m_memoryKind; }
+    /// 状态文件头里的记忆类型：开着投机解码的混合模型带「+rsN」（循环状态里多存最后一批的投影输入，格式不一样）
+    const std::string& memoryKind() const override { return m_stateKind; }
     int withSequence(int seq, const std::function<int(SequenceCache& cache, MemoryOps& memory)>& job) override;
     bool evictIdleSequence(int keep) override;
 
@@ -90,6 +102,10 @@ private:
     common_chat_templates_ptr m_templates;
     std::unique_ptr<Media> m_media;
     std::unique_ptr<MemoryOps> m_memory;
+    /// 投机解码：草稿器、草稿上下文的 MemoryOps、目标 + 草稿一起增删的那个（调度器用它）
+    std::unique_ptr<Speculator> m_speculator;
+    std::unique_ptr<MemoryOps> m_draftMemory;
+    std::unique_ptr<MirroredMemory> m_mirrored;
     std::unique_ptr<ChatFormat> m_format;
     std::unique_ptr<Scheduler> m_scheduler;
 
@@ -104,6 +120,12 @@ private:
     std::string m_mmprojPath;
     std::string m_modelSha;
     std::string m_memoryKind;
+    std::string m_stateKind;
+    /// 投机解码（/v1/info）：没开的原因（开着为空）、草稿文件
+    std::string m_speculative;
+    std::string m_draftPath;
+    std::string m_requestedDraftPath;
+    int m_requestedDraftMax = 0;
     int m_nCtx = 0;
     int m_nCtxSeq = 0;
     int m_nCtxTrain = 0;

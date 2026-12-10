@@ -1,16 +1,21 @@
 // 推理线程与请求调度（见 Scheduler.h）。
 // 照 llama.cpp tools/server/server-context.cpp 的 update_slots / pre_decode / decode / post_decode / process_token 改写
-// （MIT License，Copyright (c) 2023-2026 The ggml authors）；v2.7 加基数树前缀共享（docs/llm-design.md §3）。
+// （MIT License，Copyright (c) 2023-2026 The ggml authors）；v2.7 加基数树前缀共享（docs/llm-design.md §3）；
+// 0.5 加 MTP 投机解码（docs/llm-design.md §6，起草 / 验证 / 回退照 server 的 speculative 那几段）。
 #include "Scheduler.h"
 
 #include "Capacity.h"
 #include "RadixTree.h"
 #include "RuntimeLog.h"
+#include "SpeculativeDecoding.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <future>
 #include <mutex>
@@ -83,6 +88,8 @@ struct Request {
     /// 图片块放不下、又没有空闲序列可腾：这一步的批算完后选牺牲者（resolveMediaRoom）
     bool waitingForRoom = false;
     llama_token sampled = LLAMA_TOKEN_NULL;
+    /// 投机解码：这一步跟在 sampled 后面验证的草稿（批里 iBatch + 1 起）
+    std::vector<llama_token> draft;
     TokenText text;
     RequestStats stats;
     StopType stop = StopType::None;
@@ -168,6 +175,7 @@ public:
     {
         llama_batch_ext_clear(m_batch);
         m_size = 0;
+        m_mirror.tokens.clear();
     }
     int size() const { return m_size; }
     int capacity() const { return m_capacity; }
@@ -186,12 +194,33 @@ public:
         if (output)
             llama_batch_ext_set_output_logits(m_batch, index, true);
         ++m_size;
+        if (m_mirrorOn) {
+            common_batch::token entry {};
+            entry.id = token;
+            entry.pos.fill(0);
+            entry.pos[0] = pos;
+            entry.seq_id = seq;
+            entry.output = output;
+            entry.embd = { nullptr, 0, 0 };
+            entry.state = { nullptr, 0, 0 };
+            m_mirror.tokens.push_back(std::move(entry));
+        }
         return index;
     }
-    bool setOutput(int index) { return llama_batch_ext_set_output_logits(m_batch, index, true); }
+    bool setOutput(int index)
+    {
+        if (m_mirrorOn && index >= 0 && size_t(index) < m_mirror.tokens.size())
+            m_mirror.tokens[size_t(index)].output = true;
+        return llama_batch_ext_set_output_logits(m_batch, index, true);
+    }
     llama_batch_ext* get() const { return m_batch; }
+    /// 投机解码：同时记一份 common_batch（只填 tokens，交给 common_speculative_process 让 MTP 跟上）
+    void enableMirror() { m_mirrorOn = true; }
+    const common_batch& mirror() const { return m_mirror; }
 
 private:
+    common_batch m_mirror;
+    bool m_mirrorOn = false;
     llama_batch_ext* m_batch = nullptr;
     int m_capacity = 0;
     int m_vocabSize = 0;
@@ -303,9 +332,42 @@ struct Scheduler::Impl {
     std::vector<Request*> inBatch;
     std::atomic<bool> armed { false };
 
+    // —— 投机解码（推理线程）——
+    Speculator* const speculator;
+    MirroredMemory* const mirrored;
+    std::optional<DraftPolicy> draftPolicy;
+    std::vector<Speculator::Job> jobs;
+    std::vector<Request*> jobOwners;
+    /// 这一步给的草稿长度、生成中的请求数、有没有预填（DraftPolicy 只记纯生成的步的用时）
+    int stepDraft = 0;
+    int stepGenerating = 0;
+    bool stepPrefill = false;
+    uint64_t draftSteps = 0;
+    uint64_t draftedTokens = 0;
+    uint64_t acceptedTokens = 0;
+    /// 删不掉没对上的草稿、退回检查点重算的次数（不该有）
+    uint64_t draftFallbacks = 0;
+    /// MTP 没跟上（草稿上下文 llama_process 失败）、清空了这一批涉及的序列的次数
+    uint64_t draftSyncFailures = 0;
+    /// 纯生成的步的分项用时（微秒，/v1/info 给平均）：起草、目标模型算批、MTP 跟上、整步
+    uint64_t timedSteps = 0;
+    int64_t draftUs = 0;
+    int64_t verifyUs = 0;
+    int64_t syncUs = 0;
+    int64_t stepUs = 0;
+    int64_t stepDraftUs = 0;
+    int64_t stepSyncUs = 0;
+    /// 测试用：FRIDAY_LLM_DRAFT_FIXED=n 每步都起草 n 个（不按实测挑；0 = 一直不起草、MTP 也不跟）
+    int fixedDraft = -1;
+    /// 这一步算完要不要让 MTP 跟上（DraftPolicy::wantsSync）；不跟的步数
+    bool stepSync = false;
+    uint64_t syncSkipped = 0;
+
     explicit Impl(Config value)
         : config(std::move(value))
         , abortOnCancel(config.memory && config.memory->partialRemovable())
+        , speculator(config.speculator && config.mirrored ? config.speculator : nullptr)
+        , mirrored(config.speculator && config.mirrored ? config.mirrored : nullptr)
     {
         config.nParallel = std::max(1, std::min(config.nParallel, config.nSeq));
         caches.reserve(size_t(config.nSeqMax));
@@ -320,6 +382,16 @@ struct Scheduler::Impl {
         owners.assign(size_t(config.nSeqMax), Owner {});
         budget = config.nBatch;
         batch = std::make_unique<Batch>(config.ctx, config.vocab);
+        if (speculator) {
+            batch->enableMirror();
+            DraftPolicy::Config draftConfig;
+            draftConfig.maxDraft = speculator->maxDraft();
+            draftPolicy.emplace(draftConfig);
+            if (const char* fixed = std::getenv("FRIDAY_LLM_DRAFT_FIXED"); fixed && *fixed) {
+                fixedDraft = std::clamp(std::atoi(fixed), 0, speculator->maxDraft());
+                logf(FLR_LOG_NOTICE, "投机解码：每步固定起草 %d 个（FRIDAY_LLM_DRAFT_FIXED，测试用）", fixedDraft);
+            }
+        }
         updateStats();
     }
 
@@ -803,7 +875,9 @@ struct Scheduler::Impl {
     void step()
     {
         reapCancelled();
+        bool retried = false;
         while (!active.empty()) {
+            const int64_t stepStart = ggml_time_us();
             buildBatch();
             compact();
             if (batch->size() == 0)
@@ -812,6 +886,7 @@ struct Scheduler::Impl {
             // KV 满后减小批大小重试时，llama 每次都报一行 failed to find a memory slot：第一次照报，重试的那些降成 DEBUG
             setLibraryErrorsQuiet(budget < config.nBatch);
             const int64_t decodeStart = ggml_time_us();
+            int64_t decodeEnd = decodeStart;
             const int ret = llama_process(config.ctx, LLAMA_PROCESS_TYPE_DECODE, batch->get());
             armed.store(false, std::memory_order_release);
             setLibraryErrorsQuiet(false);
@@ -822,18 +897,33 @@ struct Scheduler::Impl {
                     sampling = sampling || request->iBatch >= 0;
                 if (sampling) {
                     llama_synchronize(config.ctx);
-                    const int64_t decodeUs = ggml_time_us() - decodeStart;
+                    decodeEnd = ggml_time_us();
+                    const int64_t decodeUs = decodeEnd - decodeStart;
                     for (Request* request : inBatch) {
                         if (request->phase == Request::Phase::Generating)
                             request->decodeUs += decodeUs;
                     }
                 }
+                // MTP 跟上这一批（要在采样之前：验证完的 accept 会改它记下的隐藏状态）
+                syncDraft();
                 afterDecode();
+                // 草稿长度按纯生成的步的用时挑（预填、重试过的不算）
+                if (speculator && !stepPrefill && !retried && stepGenerating > 0) {
+                    const int64_t total = ggml_time_us() - stepStart;
+                    // 不起草的用时按不跟 MTP 算（不起草时本来就不跟，跟着是因为还在预热 / 快要试了）
+                    draftPolicy->recordStep(stepDraft, stepGenerating, stepDraft == 0 ? total - stepSyncUs : total);
+                    ++timedSteps;
+                    stepUs += total;
+                    draftUs += stepDraftUs;
+                    syncUs += stepSyncUs;
+                    verifyUs += decodeEnd - decodeStart;
+                }
                 // KV 满时减下来的批大小逐步恢复（一下子恢复到 n_batch 的话下一步多半又放不下）
                 budget = std::min(config.nBatch, budget * 2);
                 compact();
                 break;
             }
+            retried = true;
             // 1：KV 放不下（memory 已恢复到这一步之前）；-1：批次不合法（没动 memory）；2：abort 回调中止；< -1：出错
             // （2 与 < -1 时算完的 ubatch 留在 KV 里）。不可回退的模型上 2 / < -1 之后 seq_pos_max 不可信：涉及的序列退回这一步之前的检查点
             if (!abortOnCancel && (ret == 2 || ret < -1))
@@ -875,13 +965,26 @@ struct Scheduler::Impl {
             if (request->seq >= 0)
                 request->ledgerBefore = caches[size_t(request->seq)].ledger().size();
         }
-        // 生成中的请求各 1 个 token（上一步采样出来的）
+        // 生成中的请求各 1 个 token（上一步采样出来的）；投机解码时后面跟着这一步的草稿（每项都要 logits，逐个验证）
         int generating = 0;
+        stepPrefill = false;
+        stepDraft = 0;
+        stepGenerating = 0;
+        stepDraftUs = 0;
+        stepSyncUs = 0;
+        for (const std::shared_ptr<Request>& request : active) {
+            request->draft.clear();
+            if (request->phase == Request::Phase::Generating)
+                ++stepGenerating;
+        }
+        if (speculator && stepGenerating > 0)
+            draftAll();
         for (const std::shared_ptr<Request>& request : active) {
             if (request->phase != Request::Phase::Generating)
                 continue;
             SequenceCache& cache = caches[size_t(request->seq)];
-            const int index = batch->add(request->sampled, cache.nextPos(), request->seq, true);
+            const llama_pos pos = cache.nextPos();
+            const int index = batch->add(request->sampled, pos, request->seq, true);
             if (index < 0) {
                 fail(*request, FLR_INTERNAL, "生成的 token 加不进批次");
                 continue;
@@ -889,12 +992,20 @@ struct Scheduler::Impl {
             cache.append(LedgerItem::text(request->sampled));
             request->iBatch = index;
             request->added = 1;
+            // 草稿不进账本：验证完只追加对上的那几个
+            for (size_t k = 0; k < request->draft.size(); ++k) {
+                if (batch->add(request->draft[k], pos + 1 + llama_pos(k), request->seq, true) < 0) {
+                    request->draft.resize(k);
+                    break;
+                }
+                ++request->added;
+            }
             inBatch.push_back(request.get());
             ++generating;
         }
         // 预填中的请求按优先级（同级先来先走），把批填到上限（长提示每步最多占 n_batch − 生成中的请求数）。
         // 不可回退的模型上取消不中止 llama_process：预填部分每步最多 n_ubatch 项，取消照样一个 ubatch 内生效
-        stepLimit = abortOnCancel ? budget : std::min(budget, generating + std::max(1, config.nUbatch));
+        stepLimit = abortOnCancel ? budget : std::min(budget, batch->size() + std::max(1, config.nUbatch));
         std::vector<Request*> prefilling;
         for (const std::shared_ptr<Request>& request : active) {
             if (request->phase == Request::Phase::Prefill && !request->waitingForRoom)
@@ -910,6 +1021,80 @@ struct Scheduler::Impl {
                 break;
             prefill(*request);
         }
+        stepPrefill = stepPrefill || int(inBatch.size()) > generating;
+        // 不起草（也不快要试）时 MTP 不跟：省掉草稿上下文那一层
+        stepSync = speculator && (fixedDraft >= 0 ? fixedDraft > 0 : draftPolicy->wantsSync(stepGenerating));
+    }
+
+    /// 生成中的请求起草（组批之前；见 SpeculativeDecoding.h）。KV 池紧（批大小减过）时这一步不起草
+    void draftAll()
+    {
+        if (budget < config.nBatch)
+            return;
+        const int n = fixedDraft >= 0 ? fixedDraft : draftPolicy->choose(stepGenerating);
+        stepDraft = n;
+        if (n <= 0)
+            return;
+        jobs.clear();
+        jobOwners.clear();
+        for (const std::shared_ptr<Request>& request : active) {
+            if (request->phase != Request::Phase::Generating || request->cancelled.load())
+                continue;
+            const SequenceCache& cache = caches[size_t(request->seq)];
+            int64_t limit = n;
+            // max_tokens：这一步最多出 1 + 草稿数个 token，多起草的白算
+            const int predict = request->chat.prepared.n_predict;
+            if (predict >= 0)
+                limit = std::min<int64_t>(limit, int64_t(predict) - int64_t(request->stats.generated) - 1);
+            // 单序列上限：验证时这些草稿也要占格子
+            limit = std::min<int64_t>(limit, int64_t(config.nCtxSeq) - cache.nTokens() - 3);
+            if (limit <= 0)
+                continue;
+            Speculator::Job job;
+            job.seq = request->seq;
+            job.pos0 = cache.nextPos();
+            job.last = request->sampled;
+            job.nMax = int(limit);
+            jobs.push_back(std::move(job));
+            jobOwners.push_back(request.get());
+        }
+        if (jobs.empty())
+            return;
+        const int64_t start = ggml_time_us();
+        speculator->draft(jobs, *mirrored);
+        stepDraftUs = ggml_time_us() - start;
+        ++draftSteps;
+        for (size_t i = 0; i < jobs.size(); ++i)
+            jobOwners[i]->draft = std::move(jobs[i].result);
+    }
+
+    /// 目标上下文算完一批：MTP 跟上（这批的 token 配上隐藏状态喂给草稿上下文）。这一步不跟、或者没跟上，就清空这一批涉及的序列
+    /// 在草稿上下文里的 KV（位置要连续；空的序列从哪个位置接着都行，之后从那里补，只影响接受率）
+    void syncDraft()
+    {
+        if (!speculator || batch->size() == 0)
+            return;
+        if (!stepSync) {
+            ++syncSkipped;
+            for (const Request* request : inBatch) {
+                if (request->seq >= 0)
+                    mirrored->draftClear(request->seq);
+            }
+            return;
+        }
+        const int64_t start = ggml_time_us();
+        const bool ok = speculator->process(batch->mirror());
+        // 等草稿上下文算完再记用时（下一步起草本来也要等它）
+        llama_synchronize(speculator->draftContext());
+        stepSyncUs = ggml_time_us() - start;
+        if (ok)
+            return;
+        ++draftSyncFailures;
+        for (const Request* request : inBatch) {
+            if (request->seq >= 0)
+                mirrored->draftClear(request->seq);
+        }
+        logf(FLR_LOG_NOTICE, "MTP 草稿上下文没跟上这一批（%d 个 token），清空涉及的 %zu 个序列的草稿 KV", batch->size(), inBatch.size());
     }
 
     void prefill(Request& request)
@@ -940,6 +1125,10 @@ struct Scheduler::Impl {
             armed.store(false, std::memory_order_release);
             setLibraryErrorsQuiet(false);
             inBatch.swap(batchRequests);
+            stepPrefill = true;
+            // 图片的嵌入没喂给 MTP：草稿上下文里这个序列清空，之后的 token 从空接着补（不清的话位置接不上，整批的追平都会失败）
+            if (mirrored)
+                mirrored->draftClear(request.seq);
             if (result != 0) {
                 cache.rollback(*config.memory, request.seq);
                 request.nDone = int(cache.ledger().size());
@@ -1026,8 +1215,9 @@ struct Scheduler::Impl {
         for (Request* request : inBatch) {
             if (request->phase == Request::Phase::Done)
                 continue;
-            // 这一步里被取消的：不再采样（算完的 token 留在 KV、账本里，下一个请求照样复用）
+            // 这一步里被取消的：不再采样（算完的 token 留在 KV、账本里，下一个请求照样复用；草稿删掉）
             if (request->cancelled.load()) {
+                dropDrafts(*request);
                 fail(*request, stopping ? FLR_NOT_READY : FLR_CANCELLED, stopping ? "正在卸载模型" : "已取消");
                 continue;
             }
@@ -1035,6 +1225,10 @@ struct Scheduler::Impl {
                 continue;
             if (request->phase == Request::Phase::Prefill)
                 request->phase = Request::Phase::Generating;
+            if (!request->draft.empty()) {
+                verify(*request);
+                continue;
+            }
             llama_token token = LLAMA_TOKEN_NULL;
             const int64_t sampleStart = ggml_time_us();
             try {
@@ -1049,12 +1243,93 @@ struct Scheduler::Impl {
             if (request->stats.generated == 1)
                 request->stats.tPromptLast = sampledAt;
             request->stats.tGenLast = sampledAt;
-            processToken(*request, token);
+            processToken(*request, token, caches[size_t(request->seq)].nTokens());
         }
     }
 
-    /// == server_context_impl::process_token
-    void processToken(Request& request, llama_token token)
+    /// 投机解码的验证（== server 的 common_sampler_sample_and_accept_n + process_token）：批里 [sampled, 草稿 1..n] 每项都有 logits，
+    /// 从第 0 项起用请求自己的采样器采样（采样器调用的次数、顺序和不开时一样），和下一个草稿一样就接着、不一样或 EOG 就停；
+    /// 采出来的逐个交给 processToken（停止词、上限、EOG 照不开时那样一个一个判）。KV 留「sampled + 用上的草稿」，其余删掉
+    void verify(Request& request)
+    {
+        const int drafted = int(request.draft.size());
+        SequenceCache& cache = caches[size_t(request.seq)];
+        std::vector<llama_token> tokens;
+        const int64_t sampleStart = ggml_time_us();
+        try {
+            for (int i = 0; i <= drafted; ++i) {
+                const llama_token token = request.sampler->sample(config.ctx, request.iBatch + i);
+                tokens.push_back(token);
+                if (i == drafted || token != request.draft[size_t(i)] || llama_vocab_is_eog(config.vocab, token))
+                    break;
+            }
+        } catch (const std::exception& exception) {
+            dropDrafts(request);
+            fail(request, FLR_INTERNAL, std::string("采样出错：") + exception.what());
+            return;
+        }
+        int matched = 0;
+        while (matched < int(tokens.size()) && matched < drafted && tokens[size_t(matched)] == request.draft[size_t(matched)])
+            ++matched;
+        const int64_t sampledAt = ggml_time_us();
+        request.sampleUs += sampledAt - sampleStart;
+        request.stats.draftN += uint64_t(drafted);
+        request.stats.draftAccepted += uint64_t(matched);
+        draftedTokens += uint64_t(drafted);
+        acceptedTokens += uint64_t(matched);
+        draftPolicy->recordAcceptance(drafted, matched);
+
+        // 单序列上限照不开时算：第 k 个 token 时 KV 里是「这一步之前的 + sampled + 前 k 个」
+        const int64_t base = cache.nTokens();
+        int processed = 0;
+        for (const llama_token token : tokens) {
+            request.stats.generated += 1;
+            request.stats.tGenLast = sampledAt;
+            processToken(request, token, base + processed);
+            ++processed;
+            if (request.phase == Request::Phase::Done)
+                break;
+        }
+        // 留下的：sampled（已在账本里）+ 前 processed − 1 个草稿（都是对上的）；最后采出来的那个下一步才进批（== 不开时）
+        for (int k = 0; k + 1 < processed; ++k)
+            cache.append(LedgerItem::text(request.draft[size_t(k)]));
+        const int row = request.iBatch + processed - 1;
+        if (processed < drafted + 1 && !config.memory->seqRemove(request.seq, cache.nextPos(), -1))
+            replayAfterRejectFailure(request);
+        else if (request.phase != Request::Phase::Done)
+            speculator->accept(request.seq, row);
+        request.draft.clear();
+    }
+
+    /// 这一步加了草稿、却没走到验证（取消、出错）：草稿的 KV 删掉（rollback 按 KV 对账：账本里没有的都删）
+    void dropDrafts(Request& request)
+    {
+        if (request.draft.empty() || request.seq < 0)
+            return;
+        request.draft.clear();
+        caches[size_t(request.seq)].rollback(*config.memory, request.seq);
+    }
+
+    /// 删不掉没对上的草稿（不该有：PART 型随便删；混合模型每步的草稿 ≤ n_rs_seq、只回退一次）：退回不晚于账本的检查点，
+    /// 请求还在生成就把缺的那段 + 刚采样出来的 token 当提示重新预填，接着生成（出的字不变）
+    void replayAfterRejectFailure(Request& request)
+    {
+        ++draftFallbacks;
+        SequenceCache& cache = caches[size_t(request.seq)];
+        std::vector<LedgerItem> kept = cache.ledger();
+        cache.discardAfter(*config.memory, request.seq, kept.size());
+        logf(FLR_LOG_WARN, "序列 %d：删不掉没对上的草稿，退回到 %zu 项（原来 %zu 项）重算", request.seq, cache.ledger().size(), kept.size());
+        if (request.phase == Request::Phase::Done)
+            return;
+        kept.push_back(LedgerItem::text(request.sampled));
+        request.chat.prepared.items = std::move(kept);
+        request.nDone = int(cache.ledger().size());
+        request.phase = Request::Phase::Prefill;
+        request.iBatch = -1;
+    }
+
+    /// == server_context_impl::process_token。nTokens：这个 token 时序列里的 KV 单元数（单序列上限按它判）
+    void processToken(Request& request, llama_token token, int64_t nTokens)
     {
         const Prepared& prepared = request.chat.prepared;
         const bool eog = llama_vocab_is_eog(config.vocab, token);
@@ -1082,8 +1357,7 @@ struct Scheduler::Impl {
             request.push(std::move(event));
         }
         // 单序列上限（不做上下文平移）：再生成一个就超了
-        const SequenceCache& cache = caches[size_t(request.seq)];
-        if (cache.nTokens() + 1 >= config.nCtxSeq) {
+        if (nTokens + 1 >= config.nCtxSeq) {
             request.truncated = true;
             request.stop = StopType::Limit;
             hasNext = false;
@@ -1225,6 +1499,7 @@ struct Scheduler::Impl {
             request->iBatch = -1;
             request->added = 0;
             request->stopHere.reset();
+            request->draft.clear();
         }
     }
 
@@ -1241,6 +1516,7 @@ struct Scheduler::Impl {
             request->iBatch = -1;
             request->added = 0;
             request->stopHere.reset();
+            request->draft.clear();
         }
     }
 
@@ -1269,13 +1545,20 @@ struct Scheduler::Impl {
     void finish(Request& request)
     {
         const RequestStats& stats = request.stats;
+        std::string drafts;
+        if (stats.draftN > 0) {
+            char text[96];
+            std::snprintf(text, sizeof(text), "；草稿 %llu 对上 %llu（%.0f%%）", (unsigned long long) stats.draftN,
+                          (unsigned long long) stats.draftAccepted, 100.0 * double(stats.draftAccepted) / double(stats.draftN));
+            drafts = text;
+        }
         logf(FLR_LOG_NOTICE,
-             "序列 %d：提示 %lld = 复用 %llu + 预填 %llu（%.0f ms，%.0f tok/s）| 生成 %llu（%.0f ms，%.1f tok/s；每步计算 %.2f + 采样 %.2f ms）| %s | "
+             "序列 %d：提示 %lld = 复用 %llu + 预填 %llu（%.0f ms，%.0f tok/s）| 生成 %llu（%.0f ms，%.1f tok/s；每个 token 计算 %.2f + 采样 %.2f ms%s）| %s | "
              "准备 %.1f + 采样器 %.1f + 排队 %.1f ms | 停止：%s",
              request.seq, (long long) request.chat.promptTokens, (unsigned long long) stats.promptCached,
              (unsigned long long) stats.promptProcessed, stats.promptMs(), stats.promptPerSecond(), (unsigned long long) stats.generated,
              stats.genMs(), stats.genPerSecond(), stats.genSteps() > 0 ? double(request.decodeUs) / 1000.0 / double(stats.genSteps()) : 0.0,
-             stats.generated > 0 ? double(request.sampleUs) / 1000.0 / double(stats.generated) : 0.0, request.reuse.c_str(),
+             stats.generated > 0 ? double(request.sampleUs) / 1000.0 / double(stats.generated) : 0.0, drafts.c_str(), request.reuse.c_str(),
              request.chat.prepareMs, request.chat.samplerMs, double(stats.tStart - request.tSubmit) / 1000.0,
              stopName(request.stop, request.truncated));
         ++requestsDone;
@@ -1351,6 +1634,22 @@ struct Scheduler::Impl {
             { "tokens_prefilled", tokensPrefilled },
             { "tree", json { { "nodes", tree.nodes }, { "items", tree.items }, { "logical", tree.logical } } },
         };
+        if (speculator) {
+            json speculative = draftPolicy->stats();
+            speculative["draft_steps"] = draftSteps;
+            speculative["fallbacks"] = draftFallbacks;
+            speculative["sync_failures"] = draftSyncFailures;
+            speculative["sync_skipped"] = syncSkipped;
+            speculative["draft_resets"] = mirrored->draftResets();
+            // 纯生成的步平均每步：起草、目标模型算批（验证）、MTP 跟上、整步（毫秒）
+            const auto average = [this](int64_t us) { return timedSteps > 0 ? std::round(double(us) / double(timedSteps) / 10.0) / 100.0 : 0.0; };
+            speculative["step_ms"] = json { { "steps", timedSteps }, { "draft", average(draftUs) }, { "verify", average(verifyUs) },
+                                            { "sync", average(syncUs) }, { "total", average(stepUs) } };
+            if (fixedDraft >= 0)
+                speculative["fixed"] = fixedDraft;
+            speculative["separate_model"] = speculator->separateModel();
+            snapshot["speculative"] = std::move(speculative);
+        }
         std::lock_guard<std::mutex> lock(statsMutex);
         statsSnapshot = std::move(snapshot);
     }

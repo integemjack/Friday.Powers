@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <regex>
 #include <set>
 #include <stdexcept>
 
@@ -133,6 +134,53 @@ bool fileExists(const std::string& path)
 {
     std::error_code error;
     return !path.empty() && std::filesystem::is_regular_file(std::filesystem::u8path(path), error);
+}
+
+/// 模型文件一共多少字节（分片的 <名字>-0000i-of-0000n.gguf 全部加起来）；读不到的不算
+uint64_t modelFileBytes(const std::string& path)
+{
+    namespace fs = std::filesystem;
+    std::error_code error;
+    const fs::path first = fs::u8path(path);
+    static const std::regex shard(R"(^(.*)-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
+    const std::string name = first.filename().u8string();
+    std::smatch match;
+    if (!std::regex_match(name, match, shard)) {
+        const auto size = fs::file_size(first, error);
+        return error ? 0 : uint64_t(size);
+    }
+    const int count = std::stoi(match[3].str());
+    uint64_t total = 0;
+    for (int i = 1; i <= count; ++i) {
+        char suffix[32];
+        std::snprintf(suffix, sizeof(suffix), "-%05d-of-%05d.gguf", i, count);
+        const auto size = fs::file_size(first.parent_path() / fs::u8path(match[1].str() + suffix), error);
+        if (!error)
+            total += uint64_t(size);
+    }
+    return total;
+}
+
+/// 放得下权重的内存：系统内存 + 独立显卡的显存（Apple 芯片、核显和内存共用，不另算）
+uint64_t weightMemoryBytes()
+{
+    uint64_t total = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t device = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(device);
+#if defined(__APPLE__)
+        if (type != GGML_BACKEND_DEVICE_TYPE_CPU)
+            continue;
+#else
+        if (type != GGML_BACKEND_DEVICE_TYPE_CPU && type != GGML_BACKEND_DEVICE_TYPE_GPU)
+            continue;
+#endif
+        size_t free = 0;
+        size_t bytes = 0;
+        ggml_backend_dev_memory(device, &free, &bytes);
+        total += uint64_t(bytes);
+    }
+    return total;
 }
 
 /// 显卡（独显 + 核显）已用的显存，MiB（日志用）
@@ -560,6 +608,32 @@ std::unique_ptr<Runtime> Runtime::load(const LoadOptions& options, flr_progress_
     // 0.1.2 MoE 模型保住 128K：fit 往内存挪的是专家张量（注意力留在显卡上），只激活一小部分、挪了也不怎么慢；
     // 稠密模型挪的是整层，慢得多，仍 32K（实测 RTX 5080 16 GB：Qwen3.6-35B-A3B IQ4_XS 以前被压到 32K）
     const bool moe = isMixtureOfExperts(options.modelPath);
+    // 投机解码（MTP，docs/llm-design.md §6）：模型自带 MTP 层，或给了单独的草稿文件
+    runtime->m_requestedDraftPath = options.draftPath;
+    runtime->m_requestedDraftMax = options.draftMax;
+    std::string draftPath = options.draftPath;
+    if (!draftPath.empty() && !fileExists(draftPath)) {
+        logf(FLR_LOG_WARN, "找不到 MTP 草稿文件（用模型自带的 MTP 层，没有就不开投机解码）：%s", draftPath.c_str());
+        draftPath.clear();
+    }
+    const int nextn = nextnLayers(options.modelPath);
+    int draftMax = std::max(0, options.draftMax);
+    if (draftMax == 0)
+        runtime->m_speculative = "关";
+    else if (nextn <= 0 && draftPath.empty())
+        runtime->m_speculative = "模型没有 MTP 层";
+    if (runtime->m_speculative.empty() && !options.draftForce) {
+        const uint64_t weights = modelFileBytes(options.modelPath) + (draftPath.empty() ? 0 : modelFileBytes(draftPath));
+        const uint64_t memory = weightMemoryBytes();
+        if (weightsExceedMemory(weights, memory)) {
+            char why[160];
+            std::snprintf(why, sizeof(why), "权重 %.1f GB 比内存%s %.1f GB 大，要从硬盘读，起草不划算",
+                          double(weights) / 1e9, memory > 0 ? "加显存" : "", double(memory) / 1e9);
+            runtime->m_speculative = why;
+        }
+    }
+    if (!runtime->m_speculative.empty())
+        draftMax = 0;
     std::vector<std::string> args { "-m", options.modelPath, "-np", std::to_string(sequences), "-kvu", "--jinja",
                                     "--fit-ctx", moe ? "131072" : "32768" };
     if (!options.mmprojPath.empty()) {
@@ -590,6 +664,17 @@ std::unique_ptr<Runtime> Runtime::load(const LoadOptions& options, flr_progress_
     if (!parsed)
         return fail(FLR_INVALID_REQUEST, "模型参数不对");
     const std::string mmprojRequest = options.mmprojPath;
+    // 投机解码只做 MTP：FRIDAY_LLAMA_ARGS 里的 --spec-type / -md 不认（草稿概率下限 --spec-draft-p-min 照用）
+    params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+    params.speculative.draft.mparams = common_params_model();
+    if (draftMax > 0) {
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        params.speculative.draft.n_max = draftMax;
+        params.speculative.draft.n_min = 0;
+        params.speculative.draft.backend_sampling = false;
+        if (!draftPath.empty())
+            params.speculative.draft.mparams.path = draftPath;
+    }
 
     LoadProgress loadProgress;
     loadProgress.fn = progress;
@@ -610,7 +695,7 @@ std::unique_ptr<Runtime> Runtime::load(const LoadOptions& options, flr_progress_
     // FRIDAY_LLAMA_ARGS 里给了 -np 的照它，按显存定容量时也不改
     const bool fixedSequences = options.sequences > 0 || params.n_parallel != sequences;
     int nSeq = std::max(1, params.n_parallel);
-    const auto applySequences = [&params, &nSeq] {
+    const auto applySequences = [&params, &nSeq, &parallel, draftMax] {
         params.n_parallel = nSeq + 1;
         // 建上下文时 llama 先 output_reserve(n_seq_max)，要求 n_outputs_max ≥ n_seq_max（llama-context.cpp:376 → 2258，不满足就
         // GGML_ASSERT、整个应用退出）。多了一个工作序列，FRIDAY_LLAMA_ARGS 给的 -b 小于序列数时（-b 4 -np 4：llama-server 照样起得来）
@@ -620,12 +705,14 @@ std::unique_ptr<Runtime> Runtime::load(const LoadOptions& options, flr_progress_
                  params.n_parallel);
             params.n_batch = params.n_parallel;
         }
-        // == server_output_limits（无投机解码）：每个序列一行 logits（n_vocab = 248320 时 n_batch 行会占 2 GB）
-        params.n_outputs_max = std::min(params.n_batch, params.n_parallel);
+        // == server_output_limits：每个序列一行 logits（n_vocab = 248320 时 n_batch 行会占 2 GB）；投机解码时在算的请求每个
+        // 1 + 草稿数行（验证），且不少于序列数（建上下文的要求）
+        const int perSeq = 1 + draftMax;
+        params.n_outputs_max = std::min(params.n_batch, std::max(params.n_parallel, std::max(1, parallel) * perSeq));
+        params.n_outputs_max_per_seq = perSeq;
     };
     params.kv_unified = true;
     applySequences();
-    params.n_outputs_max_per_seq = 1;
     // 运行时自己采样（common_sampler），不用后端采样
     params.sampling.backend_sampling = false;
     if (hasMmproj)
@@ -753,6 +840,35 @@ std::unique_ptr<Runtime> Runtime::load(const LoadOptions& options, flr_progress_
     // 纯注意力模型没有「不能回退的那部分」（PARTIAL_ONLY 对它整段都算），每序列的固定状态记 0
     if (runtime->m_memoryKind == "attention")
         runtime->m_stateBytesPerSeq = 0;
+    // 开着 n_rs_seq 的混合模型：循环状态里多存最后一批的投影输入（rs_replay），状态文件和不开时不通用
+    runtime->m_stateKind = runtime->m_memoryKind;
+    if (llama_n_rs_seq(ctx) > 0)
+        runtime->m_stateKind += "+rs" + std::to_string(llama_n_rs_seq(ctx));
+
+    // MARK: 投机解码（MTP）
+    // 没对上的草稿要能删：纯注意力（PART）随便删；混合模型靠 n_rs_seq（最后一批里删掉几个、只重放留下的），每步草稿 ≤ n_rs_seq
+    if (draftMax > 0) {
+        const bool part = runtime->m_seqRm == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+        const bool rs = runtime->m_seqRm == COMMON_CONTEXT_SEQ_RM_TYPE_RS && int(llama_n_rs_seq(ctx)) >= draftMax;
+        if (!part && !rs) {
+            runtime->m_speculative = std::string("删不掉最后几个 token（seq_rm ") + seqRmName(runtime->m_seqRm) + "）";
+        } else {
+            std::string why;
+            const uint64_t specMark = logMark();
+            runtime->m_speculator = Speculator::create(params, model, ctx, uint32_t(runtime->m_nSeqMax), &why);
+            silenceCommonLog();
+            if (!runtime->m_speculator) {
+                const std::string reason = lastErrorSince(specMark);
+                runtime->m_speculative = why + (reason.empty() ? std::string() : "：" + reason);
+            } else {
+                runtime->m_draftMemory = makeMemoryOps(runtime->m_speculator->draftContext(), COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+                runtime->m_mirrored = std::make_unique<MirroredMemory>(*runtime->m_memory, *runtime->m_draftMemory, runtime->m_nSeq);
+                runtime->m_draftPath = draftPath;
+            }
+        }
+        if (!runtime->m_speculator)
+            logf(FLR_LOG_WARN, "不开投机解码：%s", runtime->m_speculative.c_str());
+    }
     runtime->m_modelSha = modelFingerprint(params.model.path);
 
     // MARK: 模板 / 采样 / 解析环境（== server 的 chat_params + params_base）
@@ -804,6 +920,11 @@ std::unique_ptr<Runtime> Runtime::load(const LoadOptions& options, flr_progress_
     config.nCtx = runtime->m_nCtx;
     config.special = params.special;
     config.modelName = runtime->m_format->environment().modelName;
+    if (runtime->m_speculator) {
+        config.speculator = runtime->m_speculator.get();
+        config.mirrored = runtime->m_mirrored.get();
+        config.memory = runtime->m_mirrored.get();
+    }
     runtime->m_scheduler = std::make_unique<Scheduler>(std::move(config));
     runtime->m_scheduler->start();
 
@@ -812,20 +933,27 @@ std::unique_ptr<Runtime> Runtime::load(const LoadOptions& options, flr_progress_
     runtime->m_loadMs = double(ggml_time_us() - started) / 1000.0;
     logf(FLR_LOG_NOTICE,
          "模型已加载：%.0f ms（主模型 %.0f ms），显存 %.0f → %.0f MiB；n_ctx %d，单序列上限 %d，序列 %d + 1（同时 %d 个请求），n_batch %d，"
-         "n_ubatch %d，memory %s，seq_rm %s，KV %.1f KiB/token，循环状态 %.2f MiB/序列，思考 %s，视觉 %s",
+         "n_ubatch %d，memory %s，seq_rm %s，KV %.1f KiB/token，循环状态 %.2f MiB/序列，思考 %s，视觉 %s，投机解码 %s",
          runtime->m_loadMs, tModel, vramBefore, usedVramMiB(), runtime->m_nCtx, runtime->m_nCtxSeq, runtime->m_nSeq, runtime->m_nParallel,
          runtime->m_nBatch, runtime->m_nUbatch, runtime->m_memoryKind.c_str(), seqRmName(runtime->m_seqRm),
          double(runtime->m_kvBytesPerToken) / 1024.0, double(runtime->m_stateBytesPerSeq) / 1048576.0,
-         runtime->m_supportsThinking ? "支持" : "不支持", runtime->m_media && runtime->m_media->supportsImages() ? "有" : "无");
+         runtime->m_supportsThinking ? "支持" : "不支持", runtime->m_media && runtime->m_media->supportsImages() ? "有" : "无",
+         runtime->m_speculator ? ("MTP 最多 " + std::to_string(runtime->m_speculator->maxDraft()) + " 个"
+                                  + (runtime->m_draftPath.empty() ? std::string("（模型自带）") : "（" + runtime->m_draftPath + "）"))
+                                     .c_str()
+                               : ("不开（" + runtime->m_speculative + "）").c_str());
     return runtime;
 }
 
 Runtime::~Runtime()
 {
     shutdown();
-    // 先停调度器（它用着上下文），再放模板、媒体、上下文与模型
+    // 先停调度器（它用着上下文），再放模板、媒体、草稿器（草稿上下文挂着主上下文）、上下文与模型
     m_scheduler.reset();
     m_format.reset();
+    m_mirrored.reset();
+    m_draftMemory.reset();
+    m_speculator.reset();
     m_memory.reset();
     m_media.reset();
     m_templates.reset();
@@ -891,6 +1019,12 @@ json Runtime::info() const
         { "n_batch", m_nBatch },
         { "n_ubatch", m_nUbatch },
     };
+    // 投机解码：开着时 {"type":"mtp","draft_max","draft_path"}，统计在 cache.speculative；没开时 {"type":null,"why"}
+    if (m_speculator) {
+        result["speculative"] = json { { "type", "mtp" }, { "draft_max", m_speculator->maxDraft() }, { "draft_path", m_draftPath } };
+    } else {
+        result["speculative"] = json { { "type", nullptr }, { "why", m_speculative } };
+    }
     if (m_scheduler)
         result["cache"] = m_scheduler->stats();
     return result;

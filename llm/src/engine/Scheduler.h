@@ -1,5 +1,6 @@
 // 推理线程与请求调度。照 llama-server 的 update_slots / pre_decode / decode / post_decode（server-context.cpp）改写，
-// 去掉投机解码、LoRA、上下文平移；v2.7 起序列由调度器自己分（请求不再指定序列），加上基数树前缀共享（docs/llm-design.md §3）：
+// 去掉 LoRA、上下文平移；v2.7 起序列由调度器自己分（请求不再指定序列），加上基数树前缀共享（docs/llm-design.md §3）；
+// 0.5 起带 MTP 头的模型做投机解码（SpeculativeDecoding.h，docs/llm-design.md §6）：
 //   - 一个推理线程独占 llama_context：每步「生成中的请求各 1 个 token + 预填中的请求按优先级把批填到 n_batch（在检查点处停下）」，
 //     一次 llama_process，采样，逐 token 处理。同时在跑的请求最多 nParallel 个，其余排队（优先级高的先，同级先来先走）；
 //     KV 余量放行：在算的请求已经占的格子（共用的只算一次）+ 还要的（没预填完的提示 + 给生成留的）放不下下一个请求时，它和后面的都先等；
@@ -13,7 +14,9 @@
 //     批大小 1 仍放不下就只让一个请求失败（FLR_KV_FULL）；
 //   - 取消：调用线程置标志，生成中下一步就撤下；预填中 PART 型模型由 abort 回调中止 llama_process（≤ 1 个 ubatch），
 //     不可回退的模型（混合 / 循环 / SWA）不中止，预填每步最多 n_ubatch 项，取消落在步与步之间；
-//   - chunk 在调用线程上回调：推理线程只发「这个 token 要发的文字」与停止信息，增量解析、拼 chunk 在调用线程上做（ChatStream）。
+//   - chunk 在调用线程上回调：推理线程只发「这个 token 要发的文字」与停止信息，增量解析、拼 chunk 在调用线程上做（ChatStream）；
+//   - 投机解码：每步组批前生成中的请求各起草几个（DraftPolicy 定长度），[上一步采样的, 草稿…] 与预填同批验证，
+//     逐个采样比对、逐个 processToken，没对上的 KV 删掉（目标 + 草稿上下文），账本只追加对上的。
 #pragma once
 
 #include "ChatFormat.h"
@@ -26,6 +29,9 @@
 #include <vector>
 
 namespace flr {
+
+class Speculator;
+class MirroredMemory;
 
 class Scheduler {
 public:
@@ -57,6 +63,9 @@ public:
         bool special = false;
         /// chunk 的 model 字段
         std::string modelName;
+        /// 投机解码（MTP）；空 = 不开。开着时 memory 就是 mirrored（目标上下文 + 草稿上下文一起增删）
+        Speculator* speculator = nullptr;
+        MirroredMemory* mirrored = nullptr;
     };
 
     explicit Scheduler(Config config);

@@ -68,7 +68,8 @@ std::vector<fs::path> mainModels(const fs::path& directory, int depth = 3)
         if (!it->is_regular_file(error))
             continue;
         const std::string name = utf8(path.filename());
-        if (!hasSuffix(lower(name), ".gguf") || isProjector(name) || isLaterShard(name))
+        if (!hasSuffix(lower(name), ".gguf") || isProjector(name) || isLaterShard(name) || isDraftModel(name)
+            || lower(utf8(path.parent_path().filename())) == "mtp")
             continue;
         // 还没下完的（Friday 的下载器先写 .part 再改名；分片要齐）
         out.push_back(path);
@@ -178,6 +179,48 @@ bool isLaterShard(const std::string& fileName)
     return std::regex_search(fileName, match, shard) && match[1].str() != "00001";
 }
 
+bool isDraftModel(const std::string& fileName)
+{
+    const std::string name = lower(fileName);
+    for (const char* prefix : { "mtp-", "mtp_", "dflash-", "dflash_", "eagle3-", "eagle3_" }) {
+        if (name.rfind(prefix, 0) == 0)
+            return true;
+    }
+    return false;
+}
+
+std::string draftNear(const std::string& modelPath)
+{
+    const fs::path model = pathOf(modelPath);
+    const fs::path directory = model.parent_path();
+    std::vector<fs::path> candidates;
+    std::error_code error;
+    const auto collect = [&](const fs::path& folder) {
+        if (!fs::is_directory(folder, error))
+            return;
+        for (const auto& entry : fs::directory_iterator(folder, fs::directory_options::skip_permission_denied, error)) {
+            const std::string name = utf8(entry.path().filename());
+            if (entry.is_regular_file(error) && hasSuffix(lower(name), ".gguf") && lower(name).rfind("mtp", 0) == 0 && !isLaterShard(name))
+                candidates.push_back(entry.path());
+        }
+    };
+    collect(directory);
+    collect(directory / "MTP");
+    if (directory.has_parent_path() && directory.parent_path() != directory)
+        collect(directory.parent_path() / "MTP");
+    if (candidates.empty())
+        return {};
+    std::sort(candidates.begin(), candidates.end());
+    static const char* preferred[] = { "Q8_0", "Q6_K", "Q5_K", "Q5_K_M", "Q4_K", "Q4_K_M", "BF16", "F16" };
+    for (const char* quant : preferred) {
+        for (const fs::path& file : candidates) {
+            if (quantOf(utf8(file.filename())) == quant)
+                return utf8(file);
+        }
+    }
+    return utf8(candidates.front());
+}
+
 ModelHost::ModelHost(HostOptions options)
     : m_options(std::move(options))
 {
@@ -252,6 +295,14 @@ bool ModelHost::resolve(const json& body, ModelChoice& out, std::string* error) 
     } else {
         out.mmproj = projectorNear(pathOf(path));
     }
+    if (extra.contains("draft_path") && extra["draft_path"].is_string()) {
+        // 显式给了（空 = 不用单独的草稿文件，模型自带 MTP 层的照样开）
+        out.draft = extra["draft_path"].get<std::string>();
+        if (!out.draft.empty() && !fs::is_regular_file(pathOf(out.draft), fsError))
+            return fail("找不到 MTP 草稿文件：" + out.draft);
+    } else {
+        out.draft = draftNear(path);
+    }
     return true;
 }
 
@@ -260,7 +311,8 @@ bool ModelHost::same(const flr::Runtime& runtime, const ModelChoice& choice) con
     std::error_code error;
     const bool samePath = runtime.modelPath() == choice.path || fs::equivalent(pathOf(runtime.modelPath()), pathOf(choice.path), error);
     const bool sameProjector = runtime.mmprojPath() == choice.mmproj;
-    return samePath && sameProjector;
+    const bool sameDraft = runtime.requestedDraftPath() == choice.draft && runtime.requestedDraftMax() == m_options.draftMax;
+    return samePath && sameProjector && sameDraft;
 }
 
 int ModelHost::activeReserve() const
@@ -310,6 +362,9 @@ std::shared_ptr<flr::Runtime> ModelHost::acquire(const ModelChoice& choice, int*
         options.contextTokens = m_options.contextTokens;
         options.perSequence = m_options.perSequence;
         options.extraArgs = m_options.extraArgs;
+        options.draftMax = m_options.draftMax;
+        options.draftForce = m_options.draftForce;
+        options.draftPath = choice.draft;
         // 显存预留：放在追加参数后面，覆盖 FRIDAY_LLAMA_ARGS 里的 --fit-target
         if (reserve > kDefaultFitTargetMiB) {
             options.extraArgs.push_back("--fit-target");
@@ -440,6 +495,8 @@ json ModelHost::listModels() const
                 { "vision", !projectorNear(file).empty() },
                 { "loaded", !loaded.empty() && utf8(file) == loaded },
             });
+            if (const std::string draft = draftNear(utf8(file)); !draft.empty())
+                data.back()["draft_path"] = draft;
         }
     }
     return json { { "object", "list" }, { "data", data } };

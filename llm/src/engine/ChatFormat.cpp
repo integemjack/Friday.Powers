@@ -705,7 +705,7 @@ json RequestStats::toJson() const
 {
     const double promptPerToken = promptProcessed > 0 ? promptMs() / double(promptProcessed) : 0.0;
     const double genPerToken = genSteps() > 0 ? genMs() / double(genSteps()) : 0.0;
-    return json {
+    json value {
         { "cache_n", promptCached },
         { "prompt_n", promptProcessed },
         { "prompt_ms", promptMs() },
@@ -716,6 +716,11 @@ json RequestStats::toJson() const
         { "predicted_per_token_ms", genPerToken },
         { "predicted_per_second", genPerSecond() },
     };
+    if (draftN > 0) {
+        value["draft_n"] = draftN;
+        value["draft_n_accepted"] = draftAccepted;
+    }
+    return value;
 }
 
 // MARK: - ChatStream

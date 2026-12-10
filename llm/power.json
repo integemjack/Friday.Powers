@@ -83,6 +83,23 @@
           "title": "64 个"
         }
       ]
+    },
+    {
+      "key": "speculative",
+      "title": "投机解码（MTP）",
+      "detail": "带 MTP 头的模型（Qwen4、Qwen3.5 MTP 版等）先用 MTP 头猜后面几个字、再一次验证，出的字不变；按实测挑猜几个，不划算就不猜。模型比内存大（要从硬盘读）时自动不开。改了以后本地大模型重新启动（正在回答的会被打断）。",
+      "env": "FRIDAY_LLM_SPECULATIVE",
+      "default": "auto",
+      "choices": [
+        {
+          "value": "auto",
+          "title": "自动"
+        },
+        {
+          "value": "off",
+          "title": "关"
+        }
+      ]
     }
   ],
   "models": [],

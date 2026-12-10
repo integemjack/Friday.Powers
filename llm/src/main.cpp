@@ -1,18 +1,20 @@
 // friday-llm：Friday 的本地大模型 Power（llama.cpp + 自己的调度：连续批处理、多序列并发、基数树前缀共享）。
 //
 //   friday-llm serve  [--models DIR]… [--host 127.0.0.1] [--port 0] [--token T] [--parent-stdin]
-//                     [--parallel 0] [--sequences 0] [--ctx 0] [--per-sequence 0] [--llama-arg ARG]… [--preload MODEL] [--verbose]
+//                     [--parallel 0] [--sequences 0] [--ctx 0] [--per-sequence 0] [--speculative auto|on|off] [--draft-max 3]
+//                     [--llama-arg ARG]… [--preload MODEL] [--verbose]
 //   friday-llm info
 //   friday-llm --version
 //
 // serve 就绪后在 stdout 打一行 {"event":"listening","url":"http://127.0.0.1:端口"}；--parent-stdin 时 stdin 关了就退出
 // （Friday 拉起时用，Friday 退出 / 崩溃 Power 跟着走）。日志都在 stderr。模型按请求加载（docs/llm-protocol.md）。
 // 环境变量 FRIDAY_LLAMA_ARGS（空格分开）追加给 llama 的参数，调试用；没给 --parallel 时看 FRIDAY_LLM_PARALLEL
-// （Friday 设置里选的「同时处理几个请求」，0 / 不设 = 按显存自动）。
+// （Friday 设置里选的「同时处理几个请求」，0 / 不设 = 按显存自动）；没给 --speculative 时看 FRIDAY_LLM_SPECULATIVE（auto / on / off）。
 #include "ModelHost.h"
 #include "RuntimeLog.h"
 #include "Server.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -44,7 +46,9 @@ struct Options {
     std::string command;
     std::vector<std::string> models;
     std::string host = "127.0.0.1", token, preload;
-    int port = 0, parallel = -1, sequences = 0, ctx = 0, perSequence = 0;
+    int port = 0, parallel = -1, sequences = 0, ctx = 0, perSequence = 0, draftMax = -1;
+    /// 投机解码：auto（带 MTP 头 / 有草稿文件、权重放得进内存的模型自动开）| on（放不进也开）| off
+    std::string speculative;
     bool parentStdin = false, verbose = false;
     std::vector<std::string> llamaArgs;
 };
@@ -56,6 +60,8 @@ void usage()
                  "  friday-llm serve  [--models DIR]… [--host 127.0.0.1] [--port 0] [--token T] [--parent-stdin]\n"
                  "                    [--parallel 0]（同时在算的请求，0 = 按显存自动）[--sequences 0]（缓存的序列，0 = 按模型自动）\n"
                  "                    [--ctx 0]（KV 池，0 = 按显存自动）[--per-sequence 0]（单序列上限）\n"
+                 "                    [--speculative auto|on|off]（MTP 投机解码，auto = 带 MTP 头、权重放得进内存的模型自动开，on = 放不进也开）\n"
+                 "                    [--draft-max 3]（每步最多起草几个）\n"
                  "                    [--llama-arg ARG]…（追加给 llama 的参数）[--preload 模型]（启动就加载）[--verbose]\n"
                  "  friday-llm info\n"
                  "  friday-llm --version\n",
@@ -99,6 +105,14 @@ bool parse(int argc, char** argv, Options& o)
             if (!number(o.ctx)) return false;
         } else if (a == "--per-sequence") {
             if (!number(o.perSequence)) return false;
+        } else if (a == "--speculative") {
+            if (!next(o.speculative)) return false;
+            if (o.speculative != "auto" && o.speculative != "off" && o.speculative != "on") {
+                std::fprintf(stderr, "--speculative 只能是 auto、on 或 off：%s\n", o.speculative.c_str());
+                return false;
+            }
+        } else if (a == "--draft-max") {
+            if (!number(o.draftMax)) return false;
         } else if (a == "--llama-arg") {
             if (!next(v)) return false;
             o.llamaArgs.push_back(v);
@@ -229,6 +243,13 @@ int main(int argc, char** argv)
     hostOptions.extraArgs = o.llamaArgs;
     for (const std::string& arg : splitArgs(std::getenv("FRIDAY_LLAMA_ARGS")))
         hostOptions.extraArgs.push_back(arg);
+    if (o.speculative.empty()) {
+        const char* chosen = std::getenv("FRIDAY_LLM_SPECULATIVE");
+        o.speculative = chosen ? chosen : "auto";
+    }
+    const bool speculativeOff = o.speculative == "off" || o.speculative == "0" || o.speculative == "false";
+    hostOptions.draftMax = speculativeOff ? 0 : std::clamp(o.draftMax >= 0 ? o.draftMax : 3, 0, 16);
+    hostOptions.draftForce = o.speculative == "on";
     llm::ModelHost host(hostOptions);
 
     llm::ServerOptions serverOptions;

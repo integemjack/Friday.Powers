@@ -4,7 +4,8 @@
 
 ```
 friday-llm serve --models <模型库目录> [--models <另一个目录>]… --host 127.0.0.1 --port 0 --token <T> --parent-stdin
-                 [--parallel 0] [--sequences 0] [--ctx 0] [--per-sequence 0] [--llama-arg <llama-server 的参数>]…
+                 [--parallel 0] [--sequences 0] [--ctx 0] [--per-sequence 0] [--speculative auto|on|off] [--draft-max 3]
+                 [--llama-arg <llama-server 的参数>]…
 ```
 
 - `--models`：Friday 模型库的目录（魔搭布局 `<目录>/<组织>/<仓库>/*.gguf`，HF 布局 `models--组织--仓库/snapshots/*/`）。
@@ -15,7 +16,13 @@ friday-llm serve --models <模型库目录> [--models <另一个目录>]… --ho
 - `--ctx`：KV 池大小；0 = 自动（见 llm-design.md §4：放得下训练上下文时按剩下的显存放大，最多装 32 个会话；放不下时是模型的训练上下文，
   按显存往下调——llama.cpp 的 fit）。序列之间共用前缀，池子不必是「序列数 × 单序列上限」。
   fit 往下调时最低压到 32K（再不够才把层挪到内存里）；0.1.2 起 MoE 模型（GGUF 的 `<架构>.expert_count` > 0）最低 128K——fit 挪的是专家张量、注意力留在显卡上，只激活一小部分，挪了也不怎么慢（实测 RTX 5080 16 GB：Qwen3.6-35B-A3B IQ4_XS 从 32K 到 128K，生成 46 tok/s）。
-- 环境变量 `FRIDAY_LLAMA_ARGS`（空格分开）追加给 llama 的参数，调试用（里面给了 `-c` / `-np` 就不按显存定）。
+- `--speculative`（0.5）：投机解码（MTP，见 [llm-design.md](llm-design.md) §6）。`auto`（缺省）= 模型自带 MTP 层（GGUF 的
+  `<架构>.nextn_predict_layers` > 0）或旁边有 MTP 草稿文件、权重放得进内存（系统内存 + 独立显卡显存的 85%）就开，每步按实测挑草稿长度、
+  不划算就不起草；`on` = 放不进也开（测试用）；`off` = 不开。没给时看环境变量 `FRIDAY_LLM_SPECULATIVE`。出的字和不开时一样（同一个采样器逐个验证；浮点上不逐位相同，贪心时偶尔在两个候选几乎一样大的地方
+  选到另一个，同 llama-server，见 llm-design.md §6.2）。
+- `--draft-max`：每步最多起草几个（缺省 3，0 = 不开；混合模型每个序列按这个数多存最后一批的投影输入，见 llm-design.md §6.3）。
+- 环境变量 `FRIDAY_LLAMA_ARGS`（空格分开）追加给 llama 的参数，调试用（里面给了 `-c` / `-np` 就不按显存定；`--spec-type`、`-md`
+  不认，投机解码只按上面两个开关；`--spec-draft-p-min` 照用）。
 
 ## 1. 接口
 
@@ -51,6 +58,7 @@ Friday 的预留 = 生图 / 生视频模型文件的大小（主模型 + VAE + �
   "x_friday": {
     "model_path": "D:/…/Qwen3.5-9B-Q4_K_M.gguf",
     "mmproj_path": "D:/…/mmproj-F16.gguf",
+    "draft_path": "D:/…/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
     "session": "conversation-<uuid>",
     "priority": 1000,
     "main": true
@@ -61,6 +69,10 @@ Friday 的预留 = 生图 / 生视频模型文件的大小（主模型 + VAE + �
 - 模型：`x_friday.model_path` 直接给文件；没有就按 `model`（文件路径，或「组织/仓库[:量化档]」在 `--models` 目录里找）。
   `mmproj_path` 不给时在模型旁边找 `*mmproj*.gguf`，给空字符串 = 不看图。同一时间只加载一个模型：要的和加载着的不一样时，
   等加载着的那个的请求都结束再换，换的时候来的请求等换完。
+- `draft_path`（0.5）：MTP 草稿文件（unsloth 仓库 `MTP/` 下的 `mtp-<模型>-<量化>.gguf`，和模型一起下载）。不给时在模型旁边找：
+  同目录的 `mtp-*.gguf`、同目录或上一级目录的 `MTP/mtp-*.gguf`，几个量化档时 Q8_0 > Q6_K > Q5_K > Q4_K > BF16；给空字符串 = 不用单独的
+  草稿文件（模型自带 MTP 层的照样开）。`mtp-*` / `dflash-*` / `eagle3-*` 和 `MTP/` 目录里的文件不当主模型列在 `/v1/models` 里，
+  主模型那条多一个 `draft_path`。
 - `session`：同一段对话 / 同一个子智能体的请求带同一个值。调度器把它们放在同一个序列上接着算（上一轮的 KV 原样复用）。
   **旁路请求（完成核对、预测下一步、起标题…）不要带主对话的 session**（带了会原地截断主对话的缓存）：不带或带自己的，
   调度器会从主对话分叉出去，只算最后那几百 token。
@@ -108,6 +120,23 @@ functionary、kimi-k2、ministral3 的解析器按名字限定，Inkling 2 等�
  "tokens_reused":182340, "tokens_shared":66012, "tokens_prefilled":20391,
  "tree":{"nodes":12, "items":41022, "logical":203118, "cells":41022}}
 ```
+
+0.5 起开着投机解码时 `cache` 里多一个 `speculative`（`model.loaded.speculative` 是开没开：`{"type":"mtp","draft_max":3,"draft_path":""}`，
+没开时 `{"type":null,"why":"模型没有 MTP 层"}`）：
+
+```json
+{"draft_max":3, "drafted":5120, "accepted":3410, "accept_rate":[0.86,0.66,0.51], "expected_tokens":[1,1.86,2.42,2.66],
+ "buckets":[{"generating":"1","steps":2200,"best":3,"step_ms":[41.2,44.0,46.1,48.3],"samples":[12,40,120,2028]}],
+ "draft_steps":2180, "fallbacks":0, "sync_failures":0, "sync_skipped":0, "draft_resets":0,
+ "step_ms":{"steps":2200,"draft":4.1,"verify":38.0,"sync":3.2,"total":47.9}, "separate_model":false}
+```
+
+`accept_rate[k]` 是第 k+1 个草稿在前面都对上时也对上的比例（滑动平均），`expected_tokens[n]` 是起草 n 个时期望每步出几个 token；
+`buckets` 按「这一步同时在生成的请求数」分档，`step_ms[n]` 是起草 n 个时一步的用时、`best` 是现在挑的长度（0 = 不起草）；
+`fallbacks` 是没对上的草稿删不掉、退回检查点重算的次数（应为 0），`draft_resets` 是草稿上下文删不掉改成清空的次数，
+`sync_skipped` 是不起草、MTP 也不跟的步数（llm-design.md §6.4）；`step_ms` 是纯生成的步（没有预填、没重试）平均每步起草、
+验证（目标模型算这一批）、MTP 跟上、整步各多少毫秒；设了 `FRIDAY_LLM_DRAFT_FIXED`（测试用）时多一个 `fixed`。
+每个请求的 `timings` 同 llama-server 多 `draft_n`、`draft_n_accepted`（起草过才有）。
 
 `tree.items` 是树里的项数（共用的只算一次，≈ KV 里真正占的格子），`tree.logical` 是各序列账本加起来（不共用时要占的），
 `tree.cells` 同 `items` 但图片块按 KV 格子算。`kv`（0.2）：`cells` 池子多大，`used` 现在占了多少，`committed` 在算的请求占的加上

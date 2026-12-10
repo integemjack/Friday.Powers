@@ -118,6 +118,9 @@ struct RequestStats {
     int64_t tStart = 0;
     int64_t tPromptLast = 0;
     int64_t tGenLast = 0;
+    /// 投机解码：起草的 token 数、其中对上的（== server 的 n_draft_tokens / n_draft_accepted）
+    uint64_t draftN = 0;
+    uint64_t draftAccepted = 0;
 
     double promptMs() const { return tPromptLast == 0 ? 0.0 : double(tPromptLast - tStart) / 1000.0; }
     int64_t genUs() const;
@@ -127,7 +130,7 @@ struct RequestStats {
     double promptPerSecond() const;
     double genPerSecond() const;
     /// {"cache_n","prompt_n","prompt_ms","prompt_per_token_ms","prompt_per_second","predicted_n","predicted_ms",
-    ///  "predicted_per_token_ms","predicted_per_second"}（== server_slot_stats::to_json）
+    ///  "predicted_per_token_ms","predicted_per_second"[,"draft_n","draft_n_accepted"]}（== server_slot_stats::to_json）
     json toJson() const;
 };
 

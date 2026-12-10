@@ -126,4 +126,61 @@ int generationReserve(int nPredict, int64_t promptCells, int nCtxSeq)
     return int(std::min(want, room));
 }
 
+MoeCachePlan planMoeCache(const MoeCacheInput& input)
+{
+    MoeCachePlan plan;
+    if (!input.hostExperts) {
+        plan.why = "专家都在显卡上";
+        return plan;
+    }
+    if (input.devices.empty()) {
+        plan.why = "量不出显存";
+        return plan;
+    }
+    int64_t total = 0;
+    int64_t unified = 0;
+    std::string detail;
+    for (const MoeCacheDevice& device : input.devices) {
+        const int64_t left = device.free - device.used - device.margin - kMoeCacheSlackBytes;
+        if (!detail.empty())
+            detail += "；";
+        detail += format("%s 空闲 %lld MiB、要 %lld + 余量 %lld MiB", device.name.c_str(), (long long) (device.free / kMiB),
+                         (long long) (device.used / kMiB), (long long) (device.margin / kMiB));
+        if (left <= 0)
+            continue;
+        if (device.unified && !input.explicitSize) {
+            unified += left;
+            continue;
+        }
+        total += left;
+    }
+    if (total <= 0 && unified > 0) {
+        plan.why = "和内存共用的显卡不开（专家本来就在同一块内存里）：" + detail;
+        return plan;
+    }
+    if (total < kMoeCacheMinBytes) {
+        plan.why = format("剩下的显存不够（%lld MiB）：", (long long) (std::max<int64_t>(0, total) / kMiB)) + detail;
+        return plan;
+    }
+    plan.bytes = total - total % kMiB;
+    plan.why = format("%lld MiB：", (long long) (plan.bytes / kMiB)) + detail;
+    return plan;
+}
+
+std::vector<int64_t> moeCacheReserve(int64_t bytes, const std::vector<int64_t>& free)
+{
+    std::vector<int64_t> reserve(free.size(), 0);
+    if (bytes <= 0 || free.empty())
+        return reserve;
+    double sum = 0;
+    for (int64_t value : free)
+        sum += double(std::max<int64_t>(0, value));
+    for (size_t i = 0; i < free.size(); ++i) {
+        // 卡都报不出空闲显存时平分
+        const double share = sum > 0 ? double(std::max<int64_t>(0, free[i])) / sum : 1.0 / double(free.size());
+        reserve[i] = int64_t(double(bytes) * share);
+    }
+    return reserve;
+}
+
 } // namespace flr

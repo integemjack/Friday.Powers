@@ -43,6 +43,12 @@ struct LoadOptions {
     int contextTokens = 0;
     /// 单个序列最多占多少（--kv-unified-per-slot；0 = 不另限，最多整个池子）
     int perSequence = 0;
+    /// 放不下显存的 MoE 模型的专家缓存（docs/llm-design.md §4.4，试验，还没在独立显卡上实测，缺省关）：0 = 关、
+    /// -1 = 自动（独立显卡上用 fit 剩下的显存）、> 0 = 给它留这么多 MiB（加进 fit 的余量，fit 多挪几层专家腾出来）。
+    /// FRIDAY_LLAMA_ARGS 里的 --moe-cache-mib 当成后者
+    int moeCacheMiB = 0;
+    /// 缓存满了以后没命中的专家交给 CPU 算的比例（0…1；< 0 = 缺省 kMoeCacheCpuShare）
+    float moeCacheCpuShare = -1.0f;
     /// 追加给 common_params_parse 的参数（llama-server 的写法；环境变量 FRIDAY_LLAMA_ARGS 也追加在这）
     std::vector<std::string> extraArgs;
     /// 投机解码（MTP，docs/llm-design.md §6）：每步最多起草几个（0 = 不开）。模型自带 MTP 层或给了 draftPath 才开
@@ -134,6 +140,8 @@ private:
     int m_nParallel = 1;
     /// 按显存定容量的说明（/v1/info）
     std::string m_capacity;
+    /// 专家缓存（/v1/info 的 moe_cache；不是 MoE 时为空）
+    json m_moeCache;
     int m_nBatch = 0;
     int m_nUbatch = 0;
     uint64_t m_kvBytesPerToken = 0;

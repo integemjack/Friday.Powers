@@ -2,6 +2,7 @@
 //
 //   friday-llm serve  [--models DIR]… [--host 127.0.0.1] [--port 0] [--token T] [--parent-stdin]
 //                     [--parallel 0] [--sequences 0] [--ctx 0] [--per-sequence 0] [--speculative auto|on|off] [--draft-max 3]
+//                     [--moe-cache off|auto|MiB] [--moe-cache-cpu-share F]
 //                     [--llama-arg ARG]… [--preload MODEL] [--verbose]
 //   friday-llm info
 //   friday-llm --version
@@ -10,6 +11,7 @@
 // （Friday 拉起时用，Friday 退出 / 崩溃 Power 跟着走）。日志都在 stderr。模型按请求加载（docs/llm-protocol.md）。
 // 环境变量 FRIDAY_LLAMA_ARGS（空格分开）追加给 llama 的参数，调试用；没给 --parallel 时看 FRIDAY_LLM_PARALLEL
 // （Friday 设置里选的「同时处理几个请求」，0 / 不设 = 按显存自动）；没给 --speculative 时看 FRIDAY_LLM_SPECULATIVE（auto / on / off）。
+// 没给 --moe-cache 时看 FRIDAY_LLM_MOE_CACHE（放不下显存的 MoE 模型的专家缓存，docs/llm-design.md §4.4；试验，还没在独立显卡上实测，缺省关）。
 #include "ModelHost.h"
 #include "RuntimeLog.h"
 #include "Server.h"
@@ -49,6 +51,7 @@ struct Options {
     int port = 0, parallel = -1, sequences = 0, ctx = 0, perSequence = 0, draftMax = -1;
     /// 投机解码：auto（带 MTP 头 / 有草稿文件、权重放得进内存的模型自动开）| on（放不进也开）| off
     std::string speculative;
+    std::string moeCache, moeCacheCpuShare;
     bool parentStdin = false, verbose = false;
     std::vector<std::string> llamaArgs;
 };
@@ -62,6 +65,7 @@ void usage()
                  "                    [--ctx 0]（KV 池，0 = 按显存自动）[--per-sequence 0]（单序列上限）\n"
                  "                    [--speculative auto|on|off]（MTP 投机解码，auto = 带 MTP 头、权重放得进内存的模型自动开，on = 放不进也开）\n"
                  "                    [--draft-max 3]（每步最多起草几个）\n"
+                 "                    [--moe-cache off|auto|MiB]（放不下显存的 MoE 模型的专家缓存，试验，缺省关）[--moe-cache-cpu-share 0…1]\n"
                  "                    [--llama-arg ARG]…（追加给 llama 的参数）[--preload 模型]（启动就加载）[--verbose]\n"
                  "  friday-llm info\n"
                  "  friday-llm --version\n",
@@ -113,6 +117,10 @@ bool parse(int argc, char** argv, Options& o)
             }
         } else if (a == "--draft-max") {
             if (!number(o.draftMax)) return false;
+        } else if (a == "--moe-cache") {
+            if (!next(o.moeCache)) return false;
+        } else if (a == "--moe-cache-cpu-share") {
+            if (!next(o.moeCacheCpuShare)) return false;
         } else if (a == "--llama-arg") {
             if (!next(v)) return false;
             o.llamaArgs.push_back(v);
@@ -240,6 +248,21 @@ int main(int argc, char** argv)
     hostOptions.sequences = o.sequences;
     hostOptions.contextTokens = o.ctx;
     hostOptions.perSequence = o.perSequence;
+    // 专家缓存（试验，缺省关）：--moe-cache 或环境变量 FRIDAY_LLM_MOE_CACHE（auto / off / MiB）
+    if (o.moeCache.empty()) {
+        const char* chosen = std::getenv("FRIDAY_LLM_MOE_CACHE");
+        o.moeCache = chosen ? chosen : "";
+    }
+    if (o.moeCache == "auto")
+        hostOptions.moeCacheMiB = -1;
+    else if (!o.moeCache.empty() && o.moeCache != "off")
+        hostOptions.moeCacheMiB = std::max(-1, std::atoi(o.moeCache.c_str()));
+    if (o.moeCacheCpuShare.empty()) {
+        const char* chosen = std::getenv("FRIDAY_LLM_MOE_CACHE_CPU_SHARE");
+        o.moeCacheCpuShare = chosen ? chosen : "";
+    }
+    if (!o.moeCacheCpuShare.empty())
+        hostOptions.moeCacheCpuShare = float(std::atof(o.moeCacheCpuShare.c_str()));
     hostOptions.extraArgs = o.llamaArgs;
     for (const std::string& arg : splitArgs(std::getenv("FRIDAY_LLAMA_ARGS")))
         hostOptions.extraArgs.push_back(arg);

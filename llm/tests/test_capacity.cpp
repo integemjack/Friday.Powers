@@ -131,6 +131,92 @@ RT_TEST(capacity_generation_reserve)
     RT_CHECK_EQ(flr::generationReserve(-1, 300000, 262144), 0);
 }
 
+namespace {
+
+flr::MoeCacheDevice moeCard(int64_t freeMiB, int64_t usedMiB, int64_t marginMiB = 1024, bool unified = false)
+{
+    flr::MoeCacheDevice device;
+    device.name = "GPU0";
+    device.free = freeMiB * MiB;
+    device.used = usedMiB * MiB;
+    device.margin = marginMiB * MiB;
+    device.unified = unified;
+    return device;
+}
+
+} // namespace
+
+RT_TEST(moe_cache_uses_what_fit_left)
+{
+    // RTX 5080（16 GB，空 15.5 GB）：fit 挪完专家后权重 + 上下文 + 计算空间 12 GB，余量 1 GB → 缓存 = 15872 − 12288 − 1024 − 256
+    flr::MoeCacheInput input;
+    input.hostExperts = true;
+    input.devices = { moeCard(15872, 12288) };
+    const flr::MoeCachePlan plan = flr::planMoeCache(input);
+    RT_CHECK_EQ(plan.bytes, int64_t(15872 - 12288 - 1024 - 256) * MiB);
+    RT_CHECK(plan.why.find("GPU0") != std::string::npos);
+
+    // 视觉投影 / 生图的预留在余量里：余量大了缓存跟着小
+    input.devices = { moeCard(15872, 12288, 2048) };
+    RT_CHECK_EQ(flr::planMoeCache(input).bytes, int64_t(15872 - 12288 - 2048 - 256) * MiB);
+}
+
+RT_TEST(moe_cache_off_without_host_experts_or_room)
+{
+    flr::MoeCacheInput input;
+    input.devices = { moeCard(15872, 8192) };
+    // 专家都在显卡上（放得下）：不开
+    input.hostExperts = false;
+    RT_CHECK_EQ(flr::planMoeCache(input).bytes, int64_t(0));
+    // 挪了专家但 fit 已经用到余量边上：不够 256 MiB 不开
+    input.hostExperts = true;
+    input.devices = { moeCard(15872, 15872 - 1024 - 256 - 200) };
+    RT_CHECK_EQ(flr::planMoeCache(input).bytes, int64_t(0));
+    input.devices = { moeCard(15872, 15872 - 1024 - 256 - flr::kMoeCacheMinBytes / MiB) };
+    RT_CHECK_EQ(flr::planMoeCache(input).bytes, flr::kMoeCacheMinBytes);
+    // 一张卡都量不出来
+    input.devices.clear();
+    RT_CHECK_EQ(flr::planMoeCache(input).bytes, int64_t(0));
+}
+
+RT_TEST(moe_cache_skips_unified_memory_unless_asked)
+{
+    // Apple 芯片 / Jetson / 核显：专家本来就在同一块内存里，自动时不开；用户指定了大小（试验）照开
+    flr::MoeCacheInput input;
+    input.hostExperts = true;
+    input.devices = { moeCard(10240, 6144, 1024, true) };
+    const flr::MoeCachePlan automatic = flr::planMoeCache(input);
+    RT_CHECK_EQ(automatic.bytes, int64_t(0));
+    RT_CHECK(automatic.why.find("共用") != std::string::npos);
+    input.explicitSize = true;
+    RT_CHECK_EQ(flr::planMoeCache(input).bytes, int64_t(10240 - 6144 - 1024 - 256) * MiB);
+}
+
+RT_TEST(moe_cache_adds_up_cards)
+{
+    // 两张卡各自剩下的加起来（llama 再按空闲显存分回各卡）；剩下是负的那张不扣别的卡
+    flr::MoeCacheInput input;
+    input.hostExperts = true;
+    flr::MoeCacheDevice second = moeCard(8192, 8000);
+    second.name = "GPU1";
+    input.devices = { moeCard(24576, 20480), second };
+    RT_CHECK_EQ(flr::planMoeCache(input).bytes, int64_t(24576 - 20480 - 1024 - 256) * MiB);
+}
+
+RT_TEST(moe_cache_reserve_split_by_free)
+{
+    // 用户指定 3 GiB：fit 前按空闲显存加进各卡的余量
+    const std::vector<int64_t> reserve = flr::moeCacheReserve(3 * GiB, { 16 * GiB, 8 * GiB });
+    RT_CHECK_EQ(reserve.size(), size_t(2));
+    RT_CHECK_EQ(reserve[0], 2 * GiB);
+    RT_CHECK_EQ(reserve[1], 1 * GiB);
+    // 报不出空闲显存时平分；不要缓存时全是 0
+    const std::vector<int64_t> even = flr::moeCacheReserve(2 * GiB, { 0, 0 });
+    RT_CHECK_EQ(even[0], 1 * GiB);
+    RT_CHECK_EQ(even[1], 1 * GiB);
+    RT_CHECK_EQ(flr::moeCacheReserve(0, { 16 * GiB })[0], int64_t(0));
+}
+
 RT_TEST(radix_cells_count_shared_once_and_media_tokens)
 {
     flr::RadixTree tree;

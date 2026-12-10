@@ -79,4 +79,49 @@ CapacityPlan planCapacity(const CapacityInput& input);
 /// 给一个请求的生成留多少格子（KV 余量放行时算）：max_tokens 有就按它，最多 4096；不超过单序列上限减去提示
 int generationReserve(int nPredict, int64_t promptCells, int nCtxSeq);
 
+// ── 放不下的 MoE 模型：专家缓存（0.5，docs/llm-design.md §4.4）──
+// fit 显存不够时把一些层的专家整层挪到内存（-ot blk.N.ffn_*_exps=CPU）。llama.cpp b13132 的专家缓存（llama-moe-cache.cpp，
+// moe_cache_size）在显卡上留一块，把这些层里常用的专家按专家换进来（按使用频次分级的 LRU），小批次（≤ 32 token，生成）从缓存算，
+// 大批次（预填）照旧把用到的专家整块传到显卡、在缓存里的改成卡内拷贝。fit 不知道这块缓存：先不带缓存 fit，再按剩下的显存定大小。
+
+/// 一张卡（fit 定好放法之后 no_alloc 量的）
+struct MoeCacheDevice {
+    std::string name;
+    /// 卡上现在空着的字节
+    int64_t free = 0;
+    /// fit 定好的参数下：权重 + 上下文 + 计算空间
+    int64_t used = 0;
+    /// 要留着不用的（fit 的余量：--fit-target、视觉投影、给生图 / 生视频的预留）
+    int64_t margin = 0;
+    /// 和内存共用的显卡（Apple 芯片、Jetson、核显）：专家本来就在同一块内存里，换进「显存」只是多拷一份
+    bool unified = false;
+};
+
+struct MoeCacheInput {
+    std::vector<MoeCacheDevice> devices;
+    /// fit 之后（或用户的 -ot / --cpu-moe）有专家放在内存里
+    bool hostExperts = false;
+    /// 用户指定了大小（fit 前已经加进余量、让 fit 多挪专家腾出来）：和内存共用的显卡也照开（试验用）
+    bool explicitSize = false;
+};
+
+struct MoeCachePlan {
+    /// 给 llama 的 moe_cache_size（0 = 不开）
+    int64_t bytes = 0;
+    /// 日志 / /v1/info：怎么定的
+    std::string why;
+};
+
+/// 小于这个不开（一组层至少要放下一个 token 选中的专家，太小命中率也没意义）
+constexpr int64_t kMoeCacheMinBytes = int64_t(256) * 1024 * 1024;
+/// 每张卡在余量之外再留的：缓存多出来的查表 / CPU 那一路的计算空间、分配器的零头
+constexpr int64_t kMoeCacheSlackBytes = int64_t(256) * 1024 * 1024;
+/// 缓存满了以后没命中的专家交给 CPU 算的比例（llama 的 moe_cache_cpu_share；其余从内存传到显卡）
+constexpr float kMoeCacheCpuShare = 0.0f;
+
+MoeCachePlan planMoeCache(const MoeCacheInput& input);
+
+/// 用户指定缓存大小时，fit 前每张卡的余量加多少：按空闲显存分（llama 也按空闲显存把缓存分给各卡）
+std::vector<int64_t> moeCacheReserve(int64_t bytes, const std::vector<int64_t>& free);
+
 } // namespace flr

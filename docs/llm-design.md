@@ -43,7 +43,9 @@ b12708 加载就报 `unknown pre-tokenizer type: 'qwen4'`；另外解析器认�
 `COMMON_CHAT_MARK_MEDIA` 标出（common 从消息里的 `media_marker` 部件收集标记，这里每个运行时一个标记照样行；Inkling 2 的看图
 分段跟着改对了）。`update_chat_msg`、流式输出、`process_token` 没变；server 的 `update_slots` 改了检查点淘汰（这里自己管检查点）、
 decode 失败清掉槽位的缓存（这里本来就 `rollback`）。llama.h 只多一行注释，`_WIN32` 段用到的 `common_get_env` 还在，没有新的量化类型；
-Qwen4 用的 `llama_memory_hybrid_idx` 只许整条 `seq_cp`，分叉改了（§3.3）。
+Qwen4 用的 `llama_memory_hybrid_idx` 只许整条 `seq_cp`，分叉改了（§3.3）。b13132 还带着试验性的专家缓存
+（`llama_context_params.moe_cache_size` / `moe_cache_cpu_share`，`src/llama-moe-cache.cpp`）：放不下显存的 MoE 模型把挪到内存的专家里常用的
+按专家放进显存，0.5 接上了但缺省关（§4.4）。
 
 实测（2026-12-10，16 GB M1，`-c 16384`）：Qwen4-35B-A3B UD-IQ2_XXS（23.4 GB，比内存大）带 mmproj 加载、对话、`reasoning_effort: low`、
 关思考（不出思考）、工具调用和回填复用、指定工具（问天气只许调 get_time 就调 get_time）、`off`、两个 400、看图（7395）都对，短回答 8–25 秒，
@@ -138,6 +140,69 @@ RTX PRO 6000（96 GB），Qwen3.6-35B-A3B（混合 MoE，NVFP4 的 Q4_K_M GGUF�
 
 另外试过、实测没有收益而没留下的：空闲缓存设上限（PRO 6000 上不设更快）、排队请求的会话不腾、同优先级最长前缀优先
 （同时干活的会话比池子装得下的多时照样来回腾）。
+
+### 4.4 放不下的 MoE：专家缓存（0.5，试验，缺省关）
+
+MoE 模型放不下显存时，fit 先把上下文压到 128K（MoE 的下限，见 llm-protocol.md 开头），还不够就**整层**把专家挪到内存
+（`blk.N.ffn_*_exps` 放 CPU，注意力和共享专家留在显卡上），这些层的专家由 CPU 算。每个 token 每层只用 128 / 256 个专家里的 8 个、
+而且用得很偏（Strata 在 12 GB 卡上实测：按专家挑热的放 17% 进显存，命中 64%；整层放同样多只「命中」约 17%），
+所以按专家缓存比按层放划算。b13132 新加的专家缓存（`src/llama-moe-cache.cpp`，`llama_context_params.moe_cache_size` /
+`moe_cache_cpu_share`，命令行 `--moe-cache-mib` / `--moe-cache-cpu-share`，标着 EXPERIMENTAL）就是做这个的：
+
+- **放什么**：只缓存「整层专家都在主机内存里、层分在某张显卡上」的层。同一张卡上专家张量布局一样的层分成一组，共用一块显存
+  （bank，`n_slots + 1` 个专家大小的槽位）和一个 LRU；预算按各卡空闲显存分、卡内按各组专家的字节数分。一组放不下一个 token
+  选中的专家数（`n_expert_used`）就不缓存这组，全都放不下时建上下文失败（llama 抛异常）。
+- **换入换出**：每层的「专家 → 槽位」表在主机内存里，调度器把它拷到显卡时走拷贝回调（`llama_moe_cache::copy`）：读回这一层选中的专家
+  （每层同步一次）、按「使用频次（半衰期 128 个 token 的衰减计数）取 log2 分 8 级，每级一个 LRU」挑牺牲者（`age / 2^级` 最大的，
+  本批要用的不挑），没命中的从内存传进槽位（相邻的合并成一次；内存放不下整个模型时用直接 I/O 读文件、钉住的中转区流水上传，
+  mmap 的专家在原地页锁定（后端的 `ggml_backend_register_host_buffer`，最多内存的一半减 4 GiB）加快上传）。缓存满了以后没命中的可以按 `cpu_share` 的比例不传、直接让 CPU 算（只在 CPU 那一路
+  不会被卸到显卡的小批次上，即 < `op_offload_min_batch_size`，CUDA / Vulkan / Metal 都是 32）。
+- **和批大小**：一个 ubatch ≤ 32 个 token、选中的专家数不超过槽位时才查缓存。更大的批（预填）不查、不换入（免得把生成用的热专家
+  挤掉），照旧把用到的专家整块传到显卡算（`op_offload`），只是在缓存里的那些改成卡内拷贝（`sched_copy_experts` → `copy_experts`）。
+  friday-llm 的连续批处理里，几个会话同时生成时一步就是几个 token（≤ 32，查缓存）；有请求在预填时，那一步的 ubatch 混着预填的块
+  （通常 > 32），那几步的生成照旧整块传 / CPU 算。
+- **后端**：要有 GPU / iGPU 类型的设备（CUDA、Vulkan、Metal 都报 GPU）；不支持按张量切分（`-sm tensor`），开了缓存就不开多卡流水并行。
+  它的「统一内存」分支只在 iOS（直接 I/O 的中转区用 CPU buffer）。Mac 上 Metal 报 GPU、挪到 CPU 的专家也是主机内存，技术上开得起来，
+  但 Apple 芯片的「显存」和内存是同一块：缓存只是把专家多拷一份，还和放不下的那部分模型文件抢页缓存（M1 上实测见下）。
+
+**接入（`Runtime::load` → `prepareMoeCache`，`Capacity::planMoeCache`）**：common 的 fit 不知道这块缓存，而 no_alloc 量出来的缓存记在
+「上下文」里——带着缓存大小 fit，fit 会为了腾缓存多挪专家（一个槽位和一个常驻专家一样大，常驻的总是命中，划不来）。所以：
+
+1. 先不带缓存自己跑一遍 fit（`common_fit_apply`，== `common_init_from_params` 里那步），把定好的放法写回 params（fit 只改
+   `tensor_split`、覆盖规则（都在 params 自己的数组里）、`n_gpu_layers`、`n_ctx`），关掉 fit；
+2. 覆盖规则里没有把 `*_exps` 放到主机内存的（专家都在显卡上）就不开；挪了的话按 fit 之后的参数再 no_alloc 量一次，
+   每张卡 `空闲 − 要用的 − fit 的余量（--fit-target、视觉投影、给生图 / 生视频的预留） − 256 MiB`（缓存多出来的查表 / CPU 那一路的
+   计算空间、分配器零头）加起来，小于 256 MiB 不开；和内存共用的显卡（Apple 芯片、Jetson、核显）自动时不开；
+3. 开缓存时关掉 CPU 的权重重排（`no_extra_bufts`）：x86 上 Q4_K / Q5_K / Q6_K / Q2_K / Q4_0 / IQ4_NL / Q8_0 / MXFP4 挪到 CPU 的专家会被
+   重排进 `CPU_REPACK`，那个 buffer 不算主机内存，llama 就认为没有能缓存的层（不报错，只是一层都不缓存）；
+4. 带缓存建上下文失败时不带缓存再加载一次（要重新读权重）；加载后用每张卡的上下文减去第 2 步量的，得出缓存实际多大（llama 按槽位取整、
+   组太小的不缓存），报在 `/v1/info` 的 `model.loaded.moe_cache`。
+
+开了投机解码时不走这条路：fit 把 MTP / 草稿的上下文和主模型一起算，按主模型量出来的剩余显存不准；0.5 起带 MTP 头、权重放得进
+内存加显存的模型缺省就开投机解码（§6），这时要试缓存得加 `--speculative off`。KV 池在 fit 之后不再变（放不下训练上下文时不放大，§4.2），不用另外留增长的余地。
+
+用法：`--moe-cache off|auto|<MiB>`（环境变量 `FRIDAY_LLM_MOE_CACHE`），缺省 `off`。`auto` 只用 fit 剩下的显存——fit 按层挪、留 1 GiB
+余量，剩下的通常不到一层专家，缓存很小；`<MiB>` 先把这么多加进 fit 的余量（按各卡空闲显存分），让 fit 多挪几层专家腾出来，再按剩下的
+定大小（Strata 那种「专家全放内存、显存全给缓存」相当于给得够大，或 `FRIDAY_LLAMA_ARGS="--cpu-moe"` 加 `auto`）。
+`--moe-cache-cpu-share`（`FRIDAY_LLM_MOE_CACHE_CPU_SHARE`）缺省 0（没命中的都传）。`FRIDAY_LLAMA_ARGS` 里的 `--moe-cache-mib` 当成
+`<MiB>`。llama 在卸载模型时把命中率记进日志（`llama_moe_cache: ubatch <= 8: hits = …, hit rate = …`，`--verbose` 才看得到）。
+
+**为什么缺省关**：还没在独立显卡上实测（2026-12-10 手边能用的那台是 RTX 2060 6 GB、磁盘放不下模型，用户定了先不测）。
+要定缺省值得在 CUDA / Vulkan 卡上比：`off`（现在的整层挪、CPU 重排开着）、`auto`、`<MiB>` 2 / 4 / 8 GiB、`--cpu-moe` + `auto`，
+各自单会话生成、长提示预填、同时 4 个会话的 tok/s，再看 `cpu_share` 0 / 0.25 / 0.5；模型用 Qwen3.6-35B-A3B 或 Qwen4-35B-A3B
+（16 GB 卡上要挪专家）。值得注意的是 `off` 和其他几档的差别里混着「CPU 重排关了」，CPU 算专家那部分会慢一些，所以还要比一档
+`off` + `--no-repack`。
+
+M1 上的结果（16 GB，Metal，Inkling-2-Mini UD-Q2_K_XL 约 18 GB，`FRIDAY_LLAMA_ARGS="-c 16384 --cpu-moe"`，2026-12-10）：
+
+| | 单会话生成 | 预填 | 2 个会话合计 | 加载 |
+|---|---|---|---|---|
+| 不开缓存 | 0.63 tok/s | 10.9 tok/s | 0.27 tok/s | 58 s |
+| `--moe-cache 1024`（实际 1217 MiB） | 0.40 | 8.8 | 0.11 | 169 s |
+
+命中率 ubatch ≤ 8 是 41%、> 8 是 9%，一共往「显存」传了 155 GiB——统一内存上这只是把专家从一处内存拷到另一处，还占掉了本来给页缓存
+放模型文件的内存，所以自动时不开。开着缓存的输出正常（温度 0 问同一个问题，思考的文字通顺）。（对照：不加 `--cpu-moe`、128K 上下文的缺省 fit 是 1.8 / 19 / 1.1。）同一台上另有模型在跑时，
+带 1 GiB 缓存的那次 Metal 直接报内存不够（`kIOGPUCommandBufferCallbackErrorOutOfMemory`），请求回 500——在 Mac 上手动给大小要留够内存。
 
 ## 5. 以后
 

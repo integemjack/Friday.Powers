@@ -21,8 +21,13 @@ friday-llm serve --models <模型库目录> [--models <另一个目录>]… --ho
   不划算就不起草；`on` = 放不进也开（测试用）；`off` = 不开。没给时看环境变量 `FRIDAY_LLM_SPECULATIVE`。出的字和不开时一样（同一个采样器逐个验证；浮点上不逐位相同，贪心时偶尔在两个候选几乎一样大的地方
   选到另一个，同 llama-server，见 llm-design.md §6.2）。
 - `--draft-max`：每步最多起草几个（缺省 3，0 = 不开；混合模型每个序列按这个数多存最后一批的投影输入，见 llm-design.md §6.3）。
+- `--moe-cache off|auto|<MiB>`（0.5，试验，缺省 `off`）：放不下显存的 MoE 模型的专家缓存（llama.cpp b13132 的 `moe_cache_size`，
+  见 [llm-design.md](llm-design.md) §4.4）。fit 把专家挪到内存后，在显卡上留一块缓存，把常用的专家按专家换进来。`auto` 只用 fit 剩下的显存
+  （独立显卡才开，Apple 芯片 / Jetson / 核显不开）；`<MiB>` 先把这么多加进 fit 的余量、让 fit 多挪专家腾出来。没给时看环境变量
+  `FRIDAY_LLM_MOE_CACHE`；`--moe-cache-cpu-share 0…1`（`FRIDAY_LLM_MOE_CACHE_CPU_SHARE`，缺省 0）是缓存满了以后没命中的专家交给 CPU 算的比例。
+  开着投机解码（上面的 `--speculative`）时不开（要试缓存加 `--speculative off`）。还没在独立显卡上实测，所以缺省关、清单的 `options` 里也没放开关。
 - 环境变量 `FRIDAY_LLAMA_ARGS`（空格分开）追加给 llama 的参数，调试用（里面给了 `-c` / `-np` 就不按显存定；`--spec-type`、`-md`
-  不认，投机解码只按上面两个开关；`--spec-draft-p-min` 照用）。
+  不认，投机解码只按上面两个开关；`--spec-draft-p-min` 照用；`--moe-cache-mib` 当成 `--moe-cache <MiB>`）。
 
 ## 1. 接口
 
@@ -141,3 +146,13 @@ functionary、kimi-k2、ministral3 的解析器按名字限定，Inkling 2 等�
 `tree.items` 是树里的项数（共用的只算一次，≈ KV 里真正占的格子），`tree.logical` 是各序列账本加起来（不共用时要占的），
 `tree.cells` 同 `items` 但图片块按 KV 格子算。`kv`（0.2）：`cells` 池子多大，`used` 现在占了多少，`committed` 在算的请求占的加上
 它们还要的（KV 余量放行按它算）；`kv_waits` 是因为池子不够先排着的请求数。`model.loaded` 另有 `capacity`：按显存定容量时怎么量的。
+
+MoE 模型的 `model.loaded` 另有 `moe_cache`（0.5，专家缓存，llm-design.md §4.4）：
+
+```json
+{"mode":"auto", "bytes":2147483648, "planned_bytes":2415919104, "cpu_share":0, "why":"2304 MiB：CUDA0 空闲 15872 MiB、要 12288 + 余量 1024 MiB"}
+```
+
+`mode`：`off`（缺省）/ `auto` / `reserve`（给了大小）/ `manual`（`-fit off` 时照给的大小）；`planned_bytes` 是交给 llama 的大小，
+`bytes` 是加载后实际占的（llama 按槽位取整、太小的层组不缓存；0 = 没开或 llama 没找到整层在内存里的专家）；`why` 是怎么定的 / 为什么没开。
+命中率 llama 只在卸载模型时记进日志（`--verbose`）。

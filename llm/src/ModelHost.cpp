@@ -361,6 +361,8 @@ std::shared_ptr<flr::Runtime> ModelHost::acquire(const ModelChoice& choice, int*
         options.sequences = m_options.sequences;
         options.contextTokens = m_options.contextTokens;
         options.perSequence = m_options.perSequence;
+        options.moeCacheMiB = m_options.moeCacheMiB;
+        options.moeCacheCpuShare = m_options.moeCacheCpuShare;
         options.extraArgs = m_options.extraArgs;
         options.draftMax = m_options.draftMax;
         options.draftForce = m_options.draftForce;

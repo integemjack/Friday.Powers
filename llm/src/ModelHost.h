@@ -29,6 +29,10 @@ struct HostOptions {
     int contextTokens = 0;
     /// 单序列上限（0 = 不另限）
     int perSequence = 0;
+    /// 放不下显存的 MoE 模型的专家缓存：0 = 关（缺省）、-1 = 自动、> 0 = 留这么多 MiB（见 flr::LoadOptions::moeCacheMiB）
+    int moeCacheMiB = 0;
+    /// 没命中的专家交给 CPU 算的比例（< 0 = 缺省）
+    float moeCacheCpuShare = -1.0f;
     /// 追加给 llama 的参数（llama-server 的写法）
     std::vector<std::string> extraArgs;
     /// 投机解码每步最多起草几个（0 = 不开；--speculative off）

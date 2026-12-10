@@ -487,9 +487,10 @@ static bool isMixtureOfExperts(const std::string& ggufPath)
 }
 
 /// 按现在的参数（只换上下文和序列数）no_alloc 加载一次，量每张卡要多少字节（权重 + 上下文 + 计算空间）。
-/// used 与 devices 一一对应（只有放模型的卡，没有主机内存那一项）；量不了返回 false
+/// used 与 devices 一一对应（只有放模型的卡，没有主机内存那一项）；context 给了的话另记每张卡的上下文（KV、循环状态）；量不了返回 false
 static bool measureDevices(const common_params& params, uint32_t nCtx, int nSeqMax, std::vector<int64_t>& used,
-                    std::vector<ggml_backend_dev_t>& devices, std::vector<int64_t>& free, uint32_t& nCtxTrain)
+                    std::vector<ggml_backend_dev_t>& devices, std::vector<int64_t>& free, uint32_t& nCtxTrain,
+                    std::vector<int64_t>* context = nullptr)
 {
     try {
         common_params copy = params;
@@ -510,9 +511,13 @@ static bool measureDevices(const common_params& params, uint32_t nCtx, int nSeqM
         silenceCommonLog();
         used.clear();
         free.clear();
+        if (context)
+            context->clear();
         for (size_t i = 0; i < devices.size() && i < data.size(); ++i) {
             used.push_back(int64_t(data[i].model + data[i].context + data[i].compute));
             free.push_back(data[i].free);
+            if (context)
+                context->push_back(int64_t(data[i].context));
         }
         return !used.empty();
     } catch (const std::exception& exception) {
@@ -567,6 +572,177 @@ static CapacityPlan planFromMeasure(const common_params& params, CapacityInput i
         input.devices.push_back(device);
     }
     return planCapacity(input);
+}
+
+/// fit 之后有没有专家放在主机内存里：覆盖规则里把专家张量（*_exps，fit 挪的、用户的 -ot / --cpu-moe / --n-cpu-moe）放到主机内存的。
+/// fit 挪到一半的那层用「ffn_…*」这种规则，后面的层都是 exps 的规则，所以只要挪了整层就认得出
+static bool hostExpertOverrides(const common_params& params)
+{
+    for (const llama_model_tensor_buft_override& override : params.tensor_buft_overrides) {
+        if (override.pattern == nullptr)
+            break;
+        if (override.buft != nullptr && ggml_backend_buft_is_host(override.buft) && std::strstr(override.pattern, "exps") != nullptr)
+            return true;
+    }
+    return false;
+}
+
+/// 放模型的显卡：没指定 -dev 时 llama 用全部独立显卡（没有独立显卡时用和内存共用的）；顺序同 fit 的余量（fit_params_target）
+static std::vector<ggml_backend_dev_t> modelGpus()
+{
+    std::vector<ggml_backend_dev_t> gpus;
+    std::vector<ggml_backend_dev_t> integrated;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t device = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(device);
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU)
+            gpus.push_back(device);
+        else if (type == GGML_BACKEND_DEVICE_TYPE_IGPU)
+            integrated.push_back(device);
+    }
+    return gpus.empty() ? integrated : gpus;
+}
+
+static bool unifiedMemory(ggml_backend_dev_t device)
+{
+#if defined(__APPLE__)
+    (void) device;
+    return true;
+#else
+    return ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+#endif
+}
+
+/// 专家缓存怎么定的（加载前 prepareMoeCache 定，加载后补实际大小）
+struct MoeCacheSetup {
+    /// auto / off / reserve（用户给了大小）/ manual（-fit off 时照用户给的）
+    std::string mode = "auto";
+    /// 给 llama 的 moe_cache_size（0 = 不开）
+    int64_t planned = 0;
+    float cpuShare = kMoeCacheCpuShare;
+    std::string why;
+    /// 不带缓存量的每张卡的上下文：加载后的上下文减去它就是缓存实际占的
+    std::vector<int64_t> context;
+    /// 加载前的 no_extra_bufts（开缓存时关掉 CPU 的权重重排，重试不带缓存时还原）
+    bool noExtraBufts = false;
+};
+
+/// 放不下显存的 MoE 模型的专家缓存（docs/llm-design.md §4.4）。fit 不知道这块缓存——带着它 fit，no_alloc 量出来的上下文里有缓存，
+/// fit 会为了腾它多挪专家（缓存里一个槽位和常驻的专家一样大，常驻的总是命中，划不来）。所以先不带缓存自己 fit（== common_init 里的
+/// common_fit_apply），把定好的放法写回 params、关掉 fit；挪了专家的话按每张卡剩下的显存（减去 fit 的余量：--fit-target、视觉投影、
+/// 给生图 / 生视频的预留）定缓存大小。用户指定了大小时先把它加进 fit 的余量，让 fit 多挪几层专家腾出来，再按剩下的定。
+/// 开缓存时关掉 CPU 的权重重排（CPU_REPACK 的 buffer 不算主机内存，llama 的缓存只认整层专家在主机内存里的层）
+static MoeCacheSetup prepareMoeCache(common_params& params, const LoadOptions& options)
+{
+    MoeCacheSetup setup;
+    setup.noExtraBufts = params.no_extra_bufts;
+    // FRIDAY_LLAMA_ARGS 里的 --moe-cache-mib / --moe-cache-cpu-share 优先（试验用）
+    const int64_t fromArgs = int64_t(params.moe_cache_size);
+    const int64_t requested = fromArgs > 0 ? fromArgs : options.moeCacheMiB > 0 ? int64_t(options.moeCacheMiB) * 1024 * 1024 : 0;
+    if (params.moe_cache_cpu_share > 0.0f)
+        setup.cpuShare = params.moe_cache_cpu_share;
+    else if (options.moeCacheCpuShare >= 0.0f)
+        setup.cpuShare = std::min(1.0f, options.moeCacheCpuShare);
+    params.moe_cache_size = 0;
+    params.moe_cache_cpu_share = 0.0f;
+    if (requested <= 0 && options.moeCacheMiB == 0) {
+        setup.mode = "off";
+        setup.why = "没开（试验，缺省关；--moe-cache auto / FRIDAY_LLM_MOE_CACHE=auto 打开）";
+        return setup;
+    }
+    if (requested > 0)
+        setup.mode = "reserve";
+    if (!params.fit_params) {
+        // -fit off：放法是用户自己定的，大小也照用户给的（没给不开）
+        setup.mode = "manual";
+        setup.planned = requested;
+        setup.why = requested > 0 ? "fit 关着，照给的大小" : "fit 关着";
+        params.moe_cache_size = size_t(std::max<int64_t>(0, requested));
+        params.moe_cache_cpu_share = setup.cpuShare;
+        return setup;
+    }
+    if (params.speculative.has_dft()
+        || std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                       [](common_speculative_type type) { return type != COMMON_SPECULATIVE_TYPE_NONE; })) {
+        // fit 把 MTP / 草稿的上下文和主模型一起算（common_fit_apply 的 extra），measureDevices 只量主模型的上下文，剩下多少算不准
+        setup.why = "开着投机解码（fit 把草稿的上下文一起算，剩下的显存量不准），不开；要试缓存加 --speculative off";
+        return setup;
+    }
+    const std::vector<ggml_backend_dev_t> gpus = modelGpus();
+    if (gpus.empty()) {
+        setup.why = "没有显卡";
+        return setup;
+    }
+    if (requested <= 0 && std::all_of(gpus.begin(), gpus.end(), unifiedMemory)) {
+        // Apple 芯片、Jetson、核显：挪到「内存」的专家和显存是同一块内存，GPU 本来就能直接读（Metal 的大批次也是），
+        // 缓存只是多拷一份、和放不下的那部分模型文件抢页缓存
+        setup.why = "和内存共用的显卡不开（专家本来就在同一块内存里）";
+        return setup;
+    }
+
+    // 1. fit（不带缓存）；用户给了大小时先加进余量
+    const std::vector<size_t> targets = params.fit_params_target;
+    if (requested > 0) {
+        std::vector<int64_t> freeNow;
+        for (ggml_backend_dev_t device : gpus) {
+            size_t free = 0;
+            size_t total = 0;
+            ggml_backend_dev_memory(device, &free, &total);
+            freeNow.push_back(int64_t(free));
+        }
+        const std::vector<int64_t> reserve = moeCacheReserve(requested, freeNow);
+        for (size_t i = 0; i < reserve.size() && i < params.fit_params_target.size(); ++i)
+            params.fit_params_target[i] += size_t(reserve[i]);
+    }
+    {
+        llama_model_params mparams = common_model_params_to_llama(params);
+        llama_context_params cparams = common_context_params_to_llama(params);
+        common_fit_apply(params, mparams, cparams);
+        silenceCommonLog();
+        // fit 改的四样：tensor_split、覆盖规则（都写在 params 自己的数组里）、层数、上下文
+        params.n_gpu_layers = mparams.n_gpu_layers;
+        params.n_ctx = int32_t(cparams.n_ctx);
+        params.fit_params = false;
+    }
+    params.fit_params_target = targets;
+
+    // 2. 挪了专家的话量剩下多少
+    if (!hostExpertOverrides(params)) {
+        setup.why = "专家都在显卡上";
+        return setup;
+    }
+    std::vector<int64_t> used;
+    std::vector<int64_t> free;
+    std::vector<ggml_backend_dev_t> devices;
+    uint32_t nCtxTrain = 0;
+    if (!measureDevices(params, uint32_t(std::max(0, params.n_ctx)), params.n_parallel, used, devices, free, nCtxTrain, &setup.context)) {
+        setup.why = "量不出显存";
+        return setup;
+    }
+    MoeCacheInput input;
+    input.hostExperts = true;
+    input.explicitSize = requested > 0;
+    for (size_t i = 0; i < devices.size(); ++i) {
+        const auto type = ggml_backend_dev_type(devices[i]);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU)
+            continue;
+        MoeCacheDevice device;
+        device.name = ggml_backend_dev_name(devices[i]);
+        device.free = free[i];
+        device.used = used[i];
+        device.margin = i < params.fit_params_target.size() ? int64_t(params.fit_params_target[i]) : int64_t(1024) * 1024 * 1024;
+        device.unified = unifiedMemory(devices[i]);
+        input.devices.push_back(device);
+    }
+    const MoeCachePlan plan = planMoeCache(input);
+    setup.why = plan.why;
+    if (plan.bytes <= 0)
+        return setup;
+    setup.planned = plan.bytes;
+    params.moe_cache_size = size_t(plan.bytes);
+    params.moe_cache_cpu_share = setup.cpuShare;
+    params.no_extra_bufts = true;
+    return setup;
 }
 
 std::unique_ptr<Runtime> Runtime::load(const LoadOptions& options, flr_progress_fn progress, void* user, LoadError& error)
@@ -741,14 +917,37 @@ std::unique_ptr<Runtime> Runtime::load(const LoadOptions& options, flr_progress_
         runtime->m_capacity = plan.why;
     }
 
+    // 放不下显存的 MoE 模型：专家缓存（docs/llm-design.md §4.4）。要缓存时 fit 在这里先做了（params.fit_params 跟着关掉）
+    const bool fitRequested = params.fit_params;
+    MoeCacheSetup moeCache;
+    if (moe) {
+        moeCache = prepareMoeCache(params, options);
+        if (moeCache.planned > 0)
+            logf(FLR_LOG_NOTICE, "专家缓存：%s（没命中的 %.0f%% 交给 CPU 算）", moeCache.why.c_str(), double(moeCache.cpuShare) * 100.0);
+        else
+            logf(FLR_LOG_NOTICE, "专家缓存不开：%s", moeCache.why.c_str());
+    }
+
     loadProgress.stages = hasMmproj ? 2 : 1;
     params.load_progress_callback = &LoadProgress::trampoline;
     params.load_progress_callback_user_data = &loadProgress;
 
     logf(FLR_LOG_NOTICE, "加载模型：%s（%s%s，-c %d，序列 %d + 工作序列 1，同时 %d 个请求，-b %d，-ub %d，fit %s）", params.model.path.c_str(),
-         guessed.c_str(), moe ? "、MoE" : "", params.n_ctx, nSeq, parallel, params.n_batch, params.n_ubatch, params.fit_params ? "开" : "关");
+         guessed.c_str(), moe ? "、MoE" : "", params.n_ctx, nSeq, parallel, params.n_batch, params.n_ubatch,
+         fitRequested ? (params.fit_params ? "开" : "已做") : "关");
     const double vramBefore = usedVramMiB();
     runtime->m_init = common_init_from_params(params);
+    if (moeCache.planned > 0 && runtime->m_init && runtime->m_init->model() && !runtime->m_init->context() && !loadProgress.cancelled) {
+        // 带缓存建不了上下文（缓存分到每组层后放不下一个 token 的专家、显存估少了……）：不带缓存再加载一次
+        logf(FLR_LOG_WARN, "带专家缓存建上下文失败（%s），不带缓存重新加载", lastErrorSince(mark).c_str());
+        runtime->m_init.reset();
+        params.moe_cache_size = 0;
+        params.moe_cache_cpu_share = 0.0f;
+        params.no_extra_bufts = moeCache.noExtraBufts;
+        moeCache.planned = 0;
+        moeCache.why = "带缓存建上下文失败，没开";
+        runtime->m_init = common_init_from_params(params);
+    }
     params.load_progress_callback = nullptr;
     params.load_progress_callback_user_data = nullptr;
     runtime->m_model = runtime->m_init ? runtime->m_init->model() : nullptr;
@@ -767,6 +966,29 @@ std::unique_ptr<Runtime> Runtime::load(const LoadOptions& options, flr_progress_
     llama_context* ctx = runtime->m_ctx;
     runtime->m_vocab = llama_model_get_vocab(model);
     const double tModel = double(ggml_time_us() - started) / 1000.0;
+    if (moe) {
+        // 缓存实际占的：加载后每张卡的上下文减去不带缓存量的（llama 按组、按槽位取整，组太小的不缓存；找不到整层在内存里的专家时整个不开）
+        int64_t actual = 0;
+        if (moeCache.planned > 0) {
+            size_t index = 0;
+            for (const common_memory_breakdown_row& row : common_memory_breakdown_rows(ctx)) {
+                if (row.kind != common_memory_breakdown_row::DEVICE)
+                    continue;
+                if (index < moeCache.context.size())
+                    actual += std::max<int64_t>(0, int64_t(row.context) - moeCache.context[index]);
+                ++index;
+            }
+            if (actual <= 0)
+                moeCache.why += "（llama 没有用上：没有整层专家在内存里）";
+        }
+        runtime->m_moeCache = json { { "mode", moeCache.mode },
+                                     { "bytes", actual },
+                                     { "planned_bytes", moeCache.planned },
+                                     { "cpu_share", actual > 0 ? moeCache.cpuShare : 0.0f },
+                                     { "why", moeCache.why } };
+        if (moeCache.planned > 0)
+            logf(FLR_LOG_NOTICE, "专家缓存实际 %.0f MiB（定的 %.0f MiB）", double(actual) / 1048576.0, double(moeCache.planned) / 1048576.0);
+    }
 
     // MARK: mmproj（WP4）
     if (hasMmproj) {
@@ -1025,6 +1247,8 @@ json Runtime::info() const
     } else {
         result["speculative"] = json { { "type", nullptr }, { "why", m_speculative } };
     }
+    if (!m_moeCache.is_null())
+        result["moe_cache"] = m_moeCache;
     if (m_scheduler)
         result["cache"] = m_scheduler->stats();
     return result;
